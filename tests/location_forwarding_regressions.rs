@@ -18,6 +18,32 @@ fn location_message() -> ChatMessage {
     }
 }
 
+fn location_message_with_place_detail(field: &str, detail: &str) -> ChatMessage {
+    if field == "label" {
+        let mut message = location_message();
+        message.text = "[Vị trí]".into();
+        message.location.as_mut().expect("location metadata").label = Some(detail.into());
+        return message;
+    }
+    let mut content = serde_json::json!({
+        "name": "Điểm hẹn",
+        "lat": 21.028511,
+        "lon": 105.854165,
+    });
+    content[field] = serde_json::json!(detail);
+    let location = zalo_rust::location::extract_location_from_wire(
+        Some(&content),
+        &serde_json::Value::Null,
+        "chat.location",
+    )
+    .expect("synthetic wire location with place detail");
+    ChatMessage {
+        text: "[Vị trí]".into(),
+        location: Some(location),
+        ..location_message()
+    }
+}
+
 #[test]
 fn location_forward_preserves_coordinates_when_wire_text_only_names_a_place() {
     let mut thread = Thread {
@@ -115,6 +141,52 @@ fn location_forward_keeps_matching_map_url_after_an_unrelated_map_url() {
     };
 
     assert_eq!(forward_content_for_message(&message), text);
+}
+
+#[test]
+fn location_forward_reuses_matching_map_links_from_all_emitted_place_details() {
+    for field in ["label", "address", "description", "desc"] {
+        for url in [
+            "https://www.openstreetmap.org/?mlat=21.028511&mlon=105.854165".to_string(),
+            google_maps_url(21.028511, 105.854165),
+        ] {
+            let detail = format!("Điểm hẹn — [Bản đồ]({url})");
+            for text in ["[Vị trí]", "Nội dung hiển thị khác"] {
+                let mut message = location_message_with_place_detail(field, &detail);
+                message.text = text.into();
+
+                let payload = forward_content_for_message(&message);
+                assert!(payload.contains(&detail), "wire {field} must be preserved");
+                assert_eq!(payload.matches(&url).count(), 1, "wire {field}: {text}");
+                assert_eq!(
+                    payload.matches("https://").count(),
+                    1,
+                    "wire {field}: {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn location_forward_adds_correct_map_link_when_place_details_link_elsewhere() {
+    let map_url = google_maps_url(21.028511, 105.854165);
+    for field in ["label", "address", "description", "desc"] {
+        for detail in [
+            "Điểm hẹn https://www.openstreetmap.org/?mlat=10.0&mlon=106.0".to_string(),
+            "Điểm hẹn https://example.invalid/place".to_string(),
+            format!("Điểm hẹn http://example.invalid/redirect?target={map_url}"),
+        ] {
+            let message = location_message_with_place_detail(field, &detail);
+
+            let payload = forward_content_for_message(&message);
+            assert!(payload.contains(&detail), "wire {field} must be preserved");
+            assert!(
+                payload.ends_with(&format!("\n{map_url}")),
+                "wire {field}: {detail}"
+            );
+        }
+    }
 }
 
 #[test]

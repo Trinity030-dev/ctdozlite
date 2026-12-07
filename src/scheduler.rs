@@ -651,6 +651,23 @@ pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
     cancel_scheduled_message_on(&conn, id)
 }
 
+/// Request immediate delivery while retaining the scheduler's single-dispatch ownership.
+///
+/// # Errors
+/// Returns an error if opening or updating the existing scheduler database fails.
+pub fn expedite_scheduled_message(db_path: &str, id: i64, now_ts: i64) -> Result<bool> {
+    // This is an existing-row operation: a deleted account must not recreate a database.
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let updated = conn.execute(
+        "UPDATE scheduled_messages
+         SET deliver_at = MIN(deliver_at, ?1), status = 'pending', error_msg = ''
+         WHERE id = ?2 AND status IN ('pending', 'failed')",
+        params![now_ts, id],
+    )?;
+    Ok(updated > 0)
+}
+
 pub(crate) fn cancel_scheduled_message_on(conn: &Connection, id: i64) -> Result<bool> {
     let changed = conn.execute(
         "DELETE FROM scheduled_messages WHERE id = ?1 AND status != 'sent'",

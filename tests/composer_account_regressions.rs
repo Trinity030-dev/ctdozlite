@@ -34,6 +34,7 @@ fn attachment_results_are_rejected_after_leaving_and_returning_to_same_account()
 #[test]
 fn unchanged_edit_emits_no_send_command() {
     assert!(edit_message_command(
+        "account-a",
         "thread-1",
         "thread-1",
         false,
@@ -42,6 +43,7 @@ fn unchanged_edit_emits_no_send_command() {
     )
     .is_none());
     assert!(edit_message_command(
+        "account-a",
         "thread-1",
         "thread-1",
         false,
@@ -54,6 +56,7 @@ fn unchanged_edit_emits_no_send_command() {
 #[test]
 fn stale_edit_emits_no_send_command() {
     assert!(edit_message_command(
+        "account-a",
         "thread-2",
         "thread-1",
         false,
@@ -65,14 +68,21 @@ fn stale_edit_emits_no_send_command() {
 
 #[test]
 fn empty_edit_emits_no_send_command() {
-    assert!(
-        edit_message_command("thread-1", "thread-1", false, original_message(), " \n ",).is_none()
-    );
+    assert!(edit_message_command(
+        "account-a",
+        "thread-1",
+        "thread-1",
+        false,
+        original_message(),
+        " \n ",
+    )
+    .is_none());
 }
 
 #[test]
 fn changed_edit_emits_replacement_for_original_thread() {
     let command = edit_message_command(
+        "account-a",
         "thread-1",
         "thread-1",
         true,
@@ -81,6 +91,7 @@ fn changed_edit_emits_replacement_for_original_thread() {
     )
     .expect("changed edit must emit a replacement");
     let WorkerCmd::EditMessageCommit {
+        scope,
         to_id,
         is_group,
         old_msg,
@@ -89,6 +100,7 @@ fn changed_edit_emits_replacement_for_original_thread() {
     else {
         panic!("edit must not become an ordinary send");
     };
+    assert_eq!(scope.account_uin(), "account-a");
     assert_eq!(to_id, "thread-1");
     assert!(is_group);
     assert_eq!(old_msg.id, "msg-1");

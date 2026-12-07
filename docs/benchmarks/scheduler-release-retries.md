@@ -43,8 +43,12 @@ The write-lock baseline is the retry queue from `18d3a86`: it has the same row
 fingerprint protection but waits up to five seconds for every locked claim and
 processes the entire queue before the active scheduler can proceed.
 
-The final measured scheduler source snapshot had SHA-256
+The measured scheduler source snapshot had SHA-256
 `07fc3a0fe7d1566575864be2e4c19e7997f6b3bf4daf7f0b16ca34851d35feea`.
+These are historical measurements of the retry queue, before the later
+`expedite_scheduled_message` addition. That addition keeps the existing poller
+as the sole sender and does not change the measured retry algorithm. The tables
+below are not new measurements of the final PR snapshot.
 
 ## Results
 

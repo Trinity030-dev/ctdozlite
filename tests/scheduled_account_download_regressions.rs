@@ -168,6 +168,8 @@ async fn queued_attachment_command_retains_scope_when_account_is_reactivated() {
     let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
     assert!(command_tx
         .send(WorkerCmd::SendAttachments {
+            admission: zalo_rust::gui::try_reserve_attachment_send().unwrap(),
+            lifetime: zalo_rust::gui::AttachmentSendLifetime::capture("account-A"),
             scope: ScheduledDispatchScope::capture_for_account("account-A"),
             to_id: "recipient-A".into(),
             is_group: false,

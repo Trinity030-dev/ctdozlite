@@ -22,3 +22,7 @@ Fixture dùng bản sao nguồn production, chỉ tắt khởi động worker m�
 Chạy fixture kết thúc với exit 0, stderr rỗng. Các assertion xác nhận chuyển tài khoản thất bại giữ text/attachment/trạng thái sửa, kết quả chuẩn bị file cũ bị bỏ, chuyển thành công xóa composer cũ, mất lịch giữ nháp A, thao tác gửi bị chặn khi đang chuyển và channel đóng không làm mất nháp.
 
 Đây là bằng chứng giao diện và ranh giới GUI/channel; không xác nhận nhánh worker lỗi snapshot, queue retry SQLite hoặc gửi mạng thật. Retry SQLite được kiểm tra riêng trong `tests/scheduled_account_download_regressions.rs`.
+
+Các ảnh và assertion mô tả tại đây là bằng chứng lịch sử của fixture ngày 07/12/2026, không xác nhận những bản sửa bổ sung sau đó. “Xóa composer cũ” nghĩa là nội dung A không hiển thị trong B; các kiểm thử mới xác nhận nháp A được lưu và khôi phục khi quay lại.
+
+Bộ kiểm thử hiện tại được mô tả tại [`tests/fixtures/README-gui-flows.md`](../../../tests/fixtures/README-gui-flows.md), bao gồm khôi phục nháp khi quay lại tài khoản, completion đến muộn, lỗi channel/SQLite và vòng đời attachment recovery. Các ảnh cũ không kiểm chứng giới hạn số lô đang chờ, thu hồi recovery khi đăng xuất/xóa credential/xóa tài khoản, hay hoạt động mạng, microphone và camera thật.

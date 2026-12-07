@@ -1358,6 +1358,9 @@ impl ZaloGuiApp {
                 self.unread_counts.remove(&tid);
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::SendMessage {
+                        scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                            &self.user_uin,
+                        ),
                         to_id: tid,
                         text,
                         is_group,
@@ -2599,6 +2602,7 @@ impl ZaloGuiApp {
                                             }
 
                                             if let Some(target) = delete_target {
+                                                self.discard_account_attachment_recovery(&target);
                                                 match crate::account_manager::delete_saved_account(&target) {
                                                     Ok(()) => {
                                                         self.show_toast("✅ Đã xóa tài khoản đã lưu khỏi thiết bị.");
@@ -5320,11 +5324,7 @@ impl ZaloGuiApp {
         }
         if let Some(target) = switch_to_uin {
             self.settings_modal_open = false;
-            // Lưu note pending của acc A vào đúng DB A trước khi worker snapshot/switch.
-            self.flush_group_note_pending();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin: target });
-            }
+            self.switch_to_saved_account(target);
         }
         if add_new_account {
             self.settings_modal_open = false;
@@ -6775,16 +6775,19 @@ impl ZaloGuiApp {
             self.schedule_custom_input = crate::scheduler::format_schedule_time(item.deliver_at);
         }
         if let Some(item) = action_send_now {
-            let _ = crate::scheduler::cancel_scheduled_message(&sched_db, item.id);
-            self.refresh_scheduled_items();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SendMessage {
-                    to_id: item.thread_id,
-                    text: item.text,
-                    is_group: item.is_group,
-                });
+            if WORKER_TX.get().is_some_and(|tx| {
+                tx.send(WorkerCmd::ExpediteScheduled {
+                    scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                        &self.user_uin,
+                    ),
+                    id: item.id,
+                })
+                .is_ok()
+            }) {
+                self.show_toast("Đang chuyển lịch sang gửi ngay…");
+            } else {
+                self.show_toast("Không thể gửi ngay: worker chưa sẵn sàng. Lịch gốc được giữ lại.");
             }
-            self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
         }
         if !open {
             self.schedule_modal_open = false;
@@ -7831,6 +7834,7 @@ impl ZaloGuiApp {
                                             cam_start_off: false,
                                         });
                                         let _ = tx.send(WorkerCmd::SendMessage {
+                                            scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
                                             to_id: call.partner_id.clone(),
                                             text: tpl,
                                             is_group: false,
@@ -9706,11 +9710,10 @@ impl ZaloGuiApp {
         if let Some(target_uin) = switch_to_uin {
             self.pending_add_account_uin = None;
             self.status_msg = "Đang khôi phục phiên đăng nhập đã lưu…".into();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
-            }
+            self.switch_to_saved_account(target_uin);
         }
         if let Some(uin) = delete_uin {
+            self.discard_account_attachment_recovery(&uin);
             match crate::account_manager::delete_saved_account(&uin) {
                 Ok(()) => self.show_toast("Đã xóa tài khoản đã lưu khỏi thiết bị"),
                 Err(e) => self.show_toast(format!("⚠️ {e}")),
@@ -10261,11 +10264,14 @@ impl ZaloGuiApp {
                 };
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(sel_cnt > 0, |ui| {
-                            if settings_btn_primary(ui, share_lbl, pal).clicked() {
-                                submit_share = true;
-                            }
-                        });
+                        ui.add_enabled_ui(
+                            sel_cnt > 0 && self.is_logged_in && !self.account_switch_pending,
+                            |ui| {
+                                if settings_btn_primary(ui, share_lbl, pal).clicked() {
+                                    submit_share = true;
+                                }
+                            },
+                        );
                         if settings_btn_secondary(ui, "Huỷ", pal).clicked() {
                             close_modal = true;
                         }
@@ -10273,7 +10279,7 @@ impl ZaloGuiApp {
                 });
             });
 
-        if submit_share {
+        if submit_share && self.is_logged_in && !self.account_switch_pending {
             let selected_targets: Vec<(String, bool, String)> = self
                 .forward_selected_ids
                 .iter()
@@ -10290,6 +10296,9 @@ impl ZaloGuiApp {
                 let single_name = selected_targets.first().map(|(_, _, n)| n.clone());
                 for (target_id, target_is_group, target_name) in selected_targets {
                     let _ = tx.send(WorkerCmd::Forward {
+                        scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                            &self.user_uin,
+                        ),
                         target_id: target_id.clone(),
                         target_is_group,
                         msg: msg.clone(),
@@ -10297,6 +10306,9 @@ impl ZaloGuiApp {
                     });
                     if !note_text.is_empty() {
                         let _ = tx.send(WorkerCmd::SendMessage {
+                            scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                &self.user_uin,
+                            ),
                             to_id: target_id,
                             text: note_text.clone(),
                             is_group: target_is_group,

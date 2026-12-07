@@ -219,6 +219,18 @@ impl MessageStore {
         Self::open_no_migrate_checked(path, |_| Ok(()))
     }
 
+    /// Open an existing account database without recreating deleted local history.
+    ///
+    /// # Errors
+    /// Returns an error for a missing database, an unsupported schema, or unavailable SQLite.
+    pub fn open_existing(path: &str) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        Self::supported_schema_version(&conn)?;
+        Self::configure_connection(&conn);
+        Ok(Self { conn, backup_account: None })
+    }
+
     /// Open and authorize the same connection before applying journal settings.
     ///
     /// # Errors
@@ -1252,16 +1264,19 @@ impl MessageStore {
         .ok()
     }
 
-    /// Lưu/đè nháp composer của 1 thread (text rỗng + không reply → xoá row).
+    /// Persist a thread's composer draft, or delete an empty draft without a reply.
+    ///
+    /// # Errors
+    /// Returns schema initialization or database write errors.
     pub fn set_draft(&mut self, thread_id: &str, text: &str, reply_ref: &str, updated_at: i64) -> Result<()> {
         if thread_id.is_empty() {
             return Ok(());
         }
-        let _ = Self::ensure_draft_reminder_schema(&self.conn);
+        Self::ensure_draft_reminder_schema(&self.conn)?;
         if text.trim().is_empty() && reply_ref.trim().is_empty() {
-            let _ = self
+            self
                 .conn
-                .execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread_id]);
+                .execute("DELETE FROM drafts WHERE thread_id = ?1", params![thread_id])?;
             return Ok(());
         }
         self.conn.execute(
@@ -1298,6 +1313,26 @@ impl MessageStore {
             .ok()
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// Read one complete composer snapshot before publishing an account switch.
+    ///
+    /// # Errors
+    /// Returns a database or row-decoding error instead of presenting a partial or empty snapshot.
+    pub fn draft_snapshot(&self) -> Result<Vec<DraftEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, text, reply_ref, updated_at FROM drafts
+             WHERE TRIM(text) != '' OR TRIM(reply_ref) != '' ORDER BY thread_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DraftEntry {
+                thread_id: row.get(0)?,
+                text: row.get(1)?,
+                reply_ref: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Tạo 1 lần nhắc về tin nhắn. `due_at` phải > `now_sec`.
@@ -2388,6 +2423,12 @@ impl MessageStore {
                 let mut oa_card: Option<crate::chat::OaRichCard> = None;
                 let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
                 let mut media_size: Option<[u32; 2]> = None;
+                let mut stored_delivery = if sm.is_outgoing {
+                    crate::message_model::DeliveryState::ServerAccepted
+                } else {
+                    crate::message_model::DeliveryState::Unknown
+                };
+                let mut client_message_id = String::new();
                 if !sm.raw_json.is_empty() {
                     // Expiry tombstone (`{"vanished":true}`): authoritative —
                     // keep the tombstone text, restore NO metadata, and never
@@ -2447,6 +2488,15 @@ impl MessageStore {
                         continue;
                     }
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sm.raw_json) {
+                        if sm.is_outgoing {
+                            if let Some(delivery) = val.get("local_delivery")
+                                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                            {
+                                stored_delivery = delivery;
+                            }
+                        }
+                        client_message_id = val.get("client_message_id").and_then(|v| v.as_str())
+                            .unwrap_or_default().to_string();
                         backup_wire = val.get("backup_wire").cloned();
                         sticker_id = val
                             .get("stickerId")
@@ -2622,6 +2672,7 @@ impl MessageStore {
                 }
                 let mut cm = ChatMessage {
                     id: sm.msg_id,
+                    client_message_id,
                     sender: if !sm.sender_name.is_empty() {
                         sm.sender_name
                     } else {
@@ -2631,11 +2682,7 @@ impl MessageStore {
                     time,
                     is_outgoing: sm.is_outgoing,
                     ts: sm.ts,
-                    delivery: if sm.is_outgoing {
-                        crate::message_model::DeliveryState::ServerAccepted
-                    } else {
-                        crate::message_model::DeliveryState::Unknown
-                    },
+                    delivery: stored_delivery,
                     kind: final_kind,
                     sticker_id,
                     sticker_cate_id,
@@ -2677,6 +2724,14 @@ impl MessageStore {
                     |r| r.get::<_, bool>(0),
                 )? {
                     cm.backup_media_ref = Some(format!("backup-media:{}", cm.id));
+                }
+                if cm.is_outgoing && !cm.client_message_id.is_empty() {
+                    // Local failures and their server echoes share the client identity even
+                    // when their receipt timestamps or storage IDs differ.
+                    let before = t.messages.len();
+                    crate::chat::merge_sent_message(t, cm);
+                    loaded_count += t.messages.len().saturating_sub(before);
+                    continue;
                 }
                 if let Some(existing) = t.messages.iter_mut().find(|existing| {
                     // Preserve the legacy cache heuristic without conflating restored IDs.
@@ -2830,6 +2885,14 @@ impl MessageStore {
 impl From<&ChatMessage> for StoredMessage {
     fn from(m: &ChatMessage) -> Self {
         let mut meta = serde_json::Map::new();
+        if m.is_outgoing {
+            if m.delivery != crate::message_model::DeliveryState::Unknown {
+                meta.insert("local_delivery".into(), serde_json::json!(m.delivery));
+            }
+            if !m.client_message_id.is_empty() {
+                meta.insert("client_message_id".into(), serde_json::json!(m.client_message_id));
+            }
+        }
         if (m.backup_local_id.is_some() || m.id.starts_with("backup:"))
             && !m.wire_ref.fields.is_empty()
         {

@@ -232,6 +232,24 @@ impl ZaloGuiApp {
                     ui.add_space(80.0);
                     ui.spinner();
                     ui.label("Đang chuyển tài khoản…");
+                    if let Some(recorder) = self.voice_recorder.as_ref() {
+                        let elapsed_s = recorder.elapsed().as_secs();
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "🔴 Đang ghi âm {:02}:{:02}",
+                                elapsed_s / 60,
+                                elapsed_s % 60
+                            ))
+                            .color(pal.danger)
+                            .strong(),
+                        );
+                        // A switch may fail, so keep the recording visible and cancellable.
+                        if ui.button("Hủy ghi âm").clicked() {
+                            self.cancel_voice_recording();
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    }
                     if !self.input_message.is_empty() {
                         ui.add_space(12.0);
                         ui.label("Bản nháp hiện tại");
@@ -262,6 +280,8 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        self.interrupted_attachment_sends
+            .retain(|request| request.lifetime.is_current());
         if self.account_switch_pending {
             self.render_account_switch_wait(ctx, pal);
             return;
@@ -5817,6 +5837,7 @@ impl ZaloGuiApp {
                 ui.set_max_width(central_rect.width());
                 let header_narrow = central_rect.width() < 460.0;
                 let header_compact = central_rect.width() < 560.0;
+                self.render_orphaned_attachment_recovery(ui);
                 if let Some((thread_id, thread_name, thread_avatar, is_group, _msg_count, thread_vanish)) =
                     thread_meta
                 {
@@ -7191,6 +7212,9 @@ impl ZaloGuiApp {
                             + (if self.replying_to.is_some() { 52.0 } else { 0.0 })
                             + (if self.editing_message.is_some() { 52.0 } else { 0.0 })
                             + (if self.voice_recorder.is_some() { 46.0 } else { 0.0 })
+                            + (if self.interrupted_attachment_sends.iter().any(|request| {
+                                request.scope.account_uin() == self.user_uin && request.to_id == thread_id
+                            }) { 44.0 } else { 0.0 })
                             + (if has_typing_banner { 36.0 } else { 0.0 })
                             + (if self.pending_attachments.is_empty() {
                                 0.0
@@ -8446,6 +8470,30 @@ impl ZaloGuiApp {
                             }
                         }
                     }
+                    if let Some(index) = self.interrupted_attachment_sends.iter().position(|request| {
+                        request.scope.account_uin() == self.user_uin && request.to_id == thread_id
+                    }) {
+                        let count = self.interrupted_attachment_sends[index].paths.len();
+                        let can_restore = self.input_message.is_empty()
+                            && self.pending_attachments.is_empty()
+                            && self.editing_message.is_none()
+                            && self.replying_to.is_none()
+                            && !self.account_switch_pending;
+                        let mut restore = false;
+                        let mut discard = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("Có {count} tệp hoặc chú thích chưa gửi."));
+                            restore = ui.add_enabled(can_restore, egui::Button::new("Khôi phục"))
+                                .on_disabled_hover_text("Lưu hoặc gửi bản nháp hiện tại trước khi khôi phục.")
+                                .clicked();
+                            discard = ui.button("Bỏ phần chưa gửi").clicked();
+                        });
+                        if restore {
+                            self.restore_interrupted_attachments(index);
+                        } else if discard {
+                            self.interrupted_attachment_sends.remove(index);
+                        }
+                    }
                     if self.voice_recorder.is_some() {
                         let mut voice_cancel = false;
                         let mut voice_send = false;
@@ -8509,10 +8557,7 @@ impl ZaloGuiApp {
                                 });
                             });
                         if voice_cancel {
-                            if let Some(rec) = self.voice_recorder.take() {
-                                rec.cancel();
-                            }
-                            self.show_toast("Đã hủy ghi âm");
+                            self.cancel_voice_recording();
                         }
                         if voice_send {
                             self.finish_voice_recording(&thread_id, is_group);
@@ -8895,17 +8940,26 @@ impl ZaloGuiApp {
                                     if let (Some((tid, is_grp)), Some(tx)) =
                                         (active_tid, WORKER_TX.get())
                                     {
-                                        let _ = tx.send(WorkerCmd::SendAttachments {
-                                            scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
-                                                &self.user_uin,
-                                            ),
-                                            to_id: tid,
-                                            is_group: is_grp,
-                                            paths: dropped,
-                                            caption: String::new(),
-                                            original_hd: self.send_hd_original,
-                                        });
-                                        self.show_toast("Đang tải lên và gửi nhanh…");
+                                        if dropped.len() > attachments::MAX_PENDING_ATTACHMENTS {
+                                            self.show_toast("Chưa gửi: mỗi lô tối đa 50 tệp. Vui lòng chọn lại.");
+                                        } else if let Some(admission) = try_reserve_attachment_send() {
+                                            if tx.send(WorkerCmd::SendAttachments {
+                                                admission,
+                                                lifetime: AttachmentSendLifetime::capture(&self.user_uin),
+                                                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
+                                                to_id: tid,
+                                                is_group: is_grp,
+                                                paths: dropped,
+                                                caption: String::new(),
+                                                original_hd: self.send_hd_original,
+                                            }).is_ok() {
+                                                self.show_toast("Đang tải lên và gửi nhanh…");
+                                            } else {
+                                                self.show_toast("Chưa gửi: kết nối xử lý đã đóng. Vui lòng thử lại.");
+                                            }
+                                        } else {
+                                            self.show_toast("Chưa gửi: hãy xử lý các lô đính kèm đang chờ rồi thử lại.");
+                                        }
                                     }
                                 } else if let Some(tx) = WORKER_TX.get() {
                                     let _ = tx.send(WorkerCmd::PrepareAttachments {
@@ -9621,6 +9675,7 @@ impl ZaloGuiApp {
                                         response.request_focus();
                                         if let Some(tx) = WORKER_TX.get() {
                                             let _ = tx.send(WorkerCmd::SendSticker {
+                                                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
                                                 to_id: thread_id.clone(),
                                                 sticker_id: chosen.sticker_id,
                                                 cate_id: chosen.cate_id,
@@ -9631,81 +9686,16 @@ impl ZaloGuiApp {
                                     } else if (send_clicked || enter_pressed)
                                         && !self.pending_attachments.is_empty()
                                     {
-                                        let paths: Vec<std::path::PathBuf> = self
-                                            .pending_attachments
-                                            .drain(..)
-                                            .map(|a| a.path)
-                                            .collect();
-                                        let cap = self.input_message.trim().to_string();
-                                        self.input_message.clear();
-                                        self.dismissed_sticker_suggest_for.clear();
-                                        self.composer_sticker_selected = None;
-                                        response.request_focus();
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ = tx.send(WorkerCmd::SendAttachments {
-                                                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
-                                                    &self.user_uin,
-                                                ),
-                                                to_id: thread_id.clone(),
-                                                is_group,
-                                                paths,
-                                                caption: cap,
-                                                original_hd: self.send_hd_original,
-                                            });
+                                        if self.submit_composer_attachments(&thread_id, is_group) {
+                                            self.dismissed_sticker_suggest_for.clear();
+                                            self.composer_sticker_selected = None;
+                                            response.request_focus();
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
-                                        let text = self.input_message.trim().to_string();
-                                        self.input_message.clear();
-                                        self.dismissed_sticker_suggest_for.clear();
-                                        self.composer_sticker_selected = None;
-                                        response.request_focus();
-                                        let editing = self.editing_message.take();
-                                        let quoted = self.replying_to.take();
-                                        if let Some(em) = editing {
-                                            let old_msg = self
-                                                .threads
-                                                .iter()
-                                                .find(|t| t.id == em.thread_id)
-                                                .and_then(|t| {
-                                                    t.messages.iter().find(|m| m.id == em.msg_id)
-                                                })
-                                                .cloned()
-                                                .unwrap_or(crate::chat::ChatMessage {
-                                                    id: em.msg_id.clone(),
-                                                    text: em.old_text,
-                                                    ts: em.msg_ts,
-                                                    is_outgoing: true,
-                                                    ..Default::default()
-                                                });
-                                            self.input_message = em.draft;
-                                            self.replying_to = quoted;
-                                            if let Some(command) = edit_message_command(
-                                                &thread_id,
-                                                &em.thread_id,
-                                                em.is_group,
-                                                old_msg,
-                                                &text,
-                                            ) {
-                                                if let Some(tx) = WORKER_TX.get() {
-                                                    let _ = tx.send(command);
-                                                    self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
-                                                }
-                                            }
-                                        } else if let Some(tx) = WORKER_TX.get() {
-                                            if let Some(quoted) = quoted {
-                                                let _ = tx.send(WorkerCmd::SendQuote {
-                                                    to_id: thread_id.clone(),
-                                                    text,
-                                                    quoted,
-                                                    is_group,
-                                                });
-                                            } else {
-                                                let _ = tx.send(WorkerCmd::SendMessage {
-                                                    to_id: thread_id.clone(),
-                                                    text,
-                                                    is_group,
-                                                });
-                                            }
+                                        if self.submit_composer_text(&thread_id, is_group) {
+                                            self.dismissed_sticker_suggest_for.clear();
+                                            self.composer_sticker_selected = None;
+                                            response.request_focus();
                                         }
                                     } else if enter_pressed {
                                         response.request_focus();
@@ -10838,6 +10828,195 @@ pub(crate) fn extract_active_mention_query(text: &str) -> Option<(usize, &str)> 
 }
 
 impl ZaloGuiApp {
+    /// Keep recovery for a missing recipient manageable without sending it elsewhere.
+    pub(super) fn render_orphaned_attachment_recovery(&mut self, ui: &mut egui::Ui) {
+        let orphaned = self
+            .interrupted_attachment_sends
+            .iter()
+            .filter(|request| {
+                request.scope.account_uin() == self.user_uin
+                    && !self.threads.iter().any(|thread| thread.id == request.to_id)
+            })
+            .count();
+        if orphaned == 0 {
+            return;
+        }
+        let mut discard = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "Có {orphaned} lô chưa gửi chưa tìm thấy hội thoại gốc."
+            ));
+            discard = ui.button("Bỏ phần chưa gửi không còn hội thoại").clicked();
+        });
+        ui.separator();
+        if discard {
+            let account_uin = &self.user_uin;
+            let threads = &self.threads;
+            self.interrupted_attachment_sends.retain(|request| {
+                request.scope.account_uin() != account_uin
+                    || threads.iter().any(|thread| thread.id == request.to_id)
+            });
+        }
+    }
+
+    /// Admit a bounded attachment batch before consuming any composer state.
+    pub(super) fn submit_composer_attachments(&mut self, thread_id: &str, is_group: bool) -> bool {
+        if self.account_switch_pending || self.pending_attachments.is_empty() {
+            return false;
+        }
+        let Some(admission) = try_reserve_attachment_send() else {
+            self.show_toast("Hãy xử lý các lô đính kèm đang chờ. Bản nháp được giữ lại.");
+            return false;
+        };
+        let command = WorkerCmd::SendAttachments {
+            admission,
+            lifetime: AttachmentSendLifetime::capture(&self.user_uin),
+            scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
+            to_id: thread_id.to_string(),
+            is_group,
+            paths: self
+                .pending_attachments
+                .iter()
+                .map(|file| file.path.clone())
+                .collect(),
+            caption: self.input_message.trim().to_string(),
+            original_hd: self.send_hd_original,
+        };
+        if !WORKER_TX.get().is_some_and(|tx| tx.send(command).is_ok()) {
+            self.show_toast("Không gửi được lệnh. Tệp và bản nháp hiện tại được giữ lại.");
+            return false;
+        }
+        self.pending_attachments.clear();
+        self.input_message.clear();
+        self.save_current_draft();
+        true
+    }
+
+    /// Restore only definitely unstarted work into its original account and recipient.
+    pub(super) fn restore_interrupted_attachments(&mut self, index: usize) -> bool {
+        let Some(request) = self.interrupted_attachment_sends.get(index) else {
+            return false;
+        };
+        if self.account_switch_pending
+            || !self.is_logged_in
+            || !request.lifetime.is_current()
+            || request.scope.account_uin() != self.user_uin
+            || !self
+                .threads
+                .get(self.selected_thread_index)
+                .is_some_and(|thread| thread.id == request.to_id)
+            || !self.input_message.is_empty()
+            || !self.pending_attachments.is_empty()
+            || self.editing_message.is_some()
+            || self.replying_to.is_some()
+        {
+            return false;
+        }
+        let Some(request) = self.interrupted_attachment_sends.remove(index) else {
+            return false;
+        };
+        self.input_message = request.caption;
+        self.send_hd_original = request.original_hd;
+        // The files were already prepared before submission. Preview textures are optional;
+        // restoring paths directly also avoids starting another cancellable preparation job.
+        self.pending_attachments = request
+            .paths
+            .into_iter()
+            .map(|path| attachments::PendingAttachment {
+                path,
+                dims: None,
+                thumb: None,
+            })
+            .collect();
+        true
+    }
+
+    /// Submit the current text intent without discarding it when the worker is unavailable.
+    pub(super) fn submit_composer_text(&mut self, thread_id: &str, is_group: bool) -> bool {
+        if self.account_switch_pending {
+            return false;
+        }
+        let text = self.input_message.trim().to_string();
+        if let Some(editing) = self.editing_message.as_ref() {
+            let old_msg = self
+                .threads
+                .iter()
+                .find(|thread| thread.id == editing.thread_id)
+                .and_then(|thread| {
+                    thread
+                        .messages
+                        .iter()
+                        .find(|message| message.id == editing.msg_id)
+                })
+                .cloned()
+                .unwrap_or(crate::chat::ChatMessage {
+                    id: editing.msg_id.clone(),
+                    text: editing.old_text.clone(),
+                    ts: editing.msg_ts,
+                    is_outgoing: true,
+                    ..Default::default()
+                });
+            if let Some(command) = edit_message_command(
+                &self.user_uin,
+                thread_id,
+                &editing.thread_id,
+                editing.is_group,
+                old_msg,
+                &text,
+            ) {
+                if !WORKER_TX.get().is_some_and(|tx| tx.send(command).is_ok()) {
+                    self.show_toast("Không gửi được lệnh sửa. Nội dung đang sửa được giữ lại.");
+                    return false;
+                }
+                self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
+            }
+            if let Some(editing) = self.editing_message.take() {
+                self.input_message = editing.draft;
+            }
+            return true;
+        }
+        if text.is_empty() {
+            return false;
+        }
+        let command = if let Some(quoted) = self.replying_to.clone() {
+            WorkerCmd::SendQuote {
+                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                    &self.user_uin,
+                ),
+                to_id: thread_id.to_string(),
+                text,
+                quoted,
+                is_group,
+            }
+        } else {
+            WorkerCmd::SendMessage {
+                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                    &self.user_uin,
+                ),
+                to_id: thread_id.to_string(),
+                text,
+                is_group,
+            }
+        };
+        if !WORKER_TX.get().is_some_and(|tx| tx.send(command).is_ok()) {
+            self.show_toast("Không gửi được tin nhắn. Bản nháp hiện tại được giữ lại.");
+            return false;
+        }
+        // Consume this draft at submission. A late completion must never delete
+        // a different draft typed or saved while the network request is pending.
+        self.input_message.clear();
+        self.replying_to = None;
+        self.save_current_draft();
+        true
+    }
+
+    fn cancel_voice_recording(&mut self) {
+        if let Some(recorder) = self.voice_recorder.take() {
+            recorder.cancel();
+            self.show_toast("Đã hủy ghi âm");
+        }
+    }
+
     /// Bắt đầu thu mic (nút 🎤). Lỗi mic/quyền → toast thân thiện, không crash.
     pub(super) fn toggle_voice_recording(&mut self) {
         if self.account_switch_pending || self.voice_recorder.is_some() {
@@ -10854,7 +11033,7 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Dừng thu, encode MP3 rồi gửi qua worker (nút Gửi thoại / bấm mic lần nữa).
+    /// Stop and encode the recording before submitting it to its account's worker.
     pub(super) fn finish_voice_recording(&mut self, thread_id: &str, is_group: bool) {
         if self.account_switch_pending {
             return;
@@ -10870,19 +11049,20 @@ impl ZaloGuiApp {
                 ));
                 match WORKER_TX.get() {
                     Some(tx) => {
-                        // Gửi thất bại (kênh đóng) → dọn ngay, không để file mồ côi.
+                        // The command owns cleanup even if the channel is closed or discarded.
                         if tx
                             .send(WorkerCmd::SendVoice {
-                                to_id: thread_id.to_string(),
-                                is_group,
-                                voice_path: record.path.clone(),
-                                voice_dir: record.dir.clone(),
-                                mime: record.mime.clone(),
-                                duration_secs: record.duration_secs,
+                                request: VoiceSendRequest {
+                                    scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                        &self.user_uin,
+                                    ),
+                                    to_id: thread_id.to_string(),
+                                    is_group,
+                                    record,
+                                },
                             })
                             .is_err()
                         {
-                            record.cleanup();
                             self.show_toast("Không gửi được thoại: kênh worker đã đóng");
                         }
                     }
