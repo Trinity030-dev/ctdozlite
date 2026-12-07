@@ -6338,12 +6338,24 @@ pub fn forward_content_for_message(msg: &ChatMessage) -> String {
                 }
             }
             let map_url = crate::location::google_maps_url(location.lat, location.lon);
-            let already_has_map_url = text.contains(&map_url)
-                || crate::location::extract_location_from_text(text).is_some_and(|parsed| {
-                    parsed.map_url.is_some()
-                        && (parsed.lat - location.lat).abs() <= 0.000_001
-                        && (parsed.lon - location.lon).abs() <= 0.000_001
-                });
+            // A preceding coordinate clause takes priority when parsing the entire text.
+            let already_has_map_url = text.split_whitespace().any(|token| {
+                let Some(url_start) = token
+                    .find("https://")
+                    .into_iter()
+                    .chain(token.find("http://"))
+                    .min()
+                else {
+                    return false;
+                };
+                crate::location::extract_location_from_text(&token[url_start..]).is_some_and(
+                    |parsed| {
+                        parsed.map_url.is_some()
+                            && (parsed.lat - location.lat).abs() <= 0.000_001
+                            && (parsed.lon - location.lon).abs() <= 0.000_001
+                    },
+                )
+            });
             if !already_has_map_url {
                 parts.push(map_url);
             }

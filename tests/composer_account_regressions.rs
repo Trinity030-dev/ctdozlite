@@ -52,7 +52,7 @@ fn unchanged_edit_emits_no_send_command() {
 }
 
 #[test]
-fn stale_or_empty_edit_emits_no_send_command() {
+fn stale_edit_emits_no_send_command() {
     assert!(edit_message_command(
         "thread-2",
         "thread-1",
@@ -61,6 +61,10 @@ fn stale_or_empty_edit_emits_no_send_command() {
         "Changed message",
     )
     .is_none());
+}
+
+#[test]
+fn empty_edit_emits_no_send_command() {
     assert!(
         edit_message_command("thread-1", "thread-1", false, original_message(), " \n ",).is_none()
     );

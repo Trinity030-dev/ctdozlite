@@ -224,6 +224,29 @@ pub(crate) fn replace_active_mention_in_text(
 pub(crate) type ThreadListCache = Option<(String, String, usize, u64, usize, Vec<usize>, std::time::Instant)>;
 
 impl ZaloGuiApp {
+    fn render_account_switch_wait(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.spinner();
+                    ui.label("Đang chuyển tài khoản…");
+                    if !self.input_message.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label("Bản nháp hiện tại");
+                        ui.add_enabled(
+                            false,
+                            egui::TextEdit::multiline(&mut self.input_message)
+                                .desired_width(420.0)
+                                .desired_rows(3),
+                        );
+                    }
+                });
+            });
+        self.render_toast_overlay(ctx, pal);
+    }
+
     /// Start loading the full-resolution texture the image viewer shows. Message bubbles and
     /// the media grid keep a 480 px copy; the `hd_` key keeps this one (and its disk cache) apart.
     pub(super) fn request_hd_texture(&mut self, full_url: &str) -> Option<String> {
@@ -239,6 +262,10 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if self.account_switch_pending {
+            self.render_account_switch_wait(ctx, pal);
+            return;
+        }
         // Responsive breakpoints based on live viewport width
         let screen_rect = ctx.screen_rect();
         let screen_w = screen_rect.width();
@@ -5777,6 +5804,11 @@ impl ZaloGuiApp {
         }
 
         // 4. CENTRAL CHAT AREA (Clean Header, Messages Stream, Icon Toolbar)
+        // The account menu can request a switch earlier in this same frame.
+        if self.account_switch_pending {
+            self.render_account_switch_wait(ctx, pal);
+            return;
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
             .show(ctx, |ui| {
@@ -7941,7 +7973,7 @@ impl ZaloGuiApp {
                                     } else if self.input_message.trim().is_empty() {
                                         self.input_message = "⏰ [Nhắc hẹn] Kiểm tra lại tin nhắn".into();
                                     }
-                                    self.schedule_editing_id = None;
+                                    self.schedule_editor.close();
                                     self.schedule_modal_open = true;
                                     self.refresh_scheduled_items();
                                     self.show_toast("🕒 Chọn mốc thời gian để đặt nhắc hẹn");
@@ -10808,7 +10840,7 @@ pub(crate) fn extract_active_mention_query(text: &str) -> Option<(usize, &str)> 
 impl ZaloGuiApp {
     /// Bắt đầu thu mic (nút 🎤). Lỗi mic/quyền → toast thân thiện, không crash.
     pub(super) fn toggle_voice_recording(&mut self) {
-        if self.voice_recorder.is_some() {
+        if self.account_switch_pending || self.voice_recorder.is_some() {
             return;
         }
         match crate::audio::VoiceRecorder::start() {
@@ -10824,6 +10856,9 @@ impl ZaloGuiApp {
 
     /// Dừng thu, encode MP3 rồi gửi qua worker (nút Gửi thoại / bấm mic lần nữa).
     pub(super) fn finish_voice_recording(&mut self, thread_id: &str, is_group: bool) {
+        if self.account_switch_pending {
+            return;
+        }
         let Some(rec) = self.voice_recorder.take() else {
             return;
         };

@@ -63,6 +63,13 @@ fn location_forward_keeps_one_url_when_text_already_contains_a_maps_link() {
         "https://www.openstreetmap.org/?mlat=21.028511&mlon=105.854165#map=16/21.028511/105.854165";
     for text in [
         format!("Điểm hẹn\n{url}"),
+        format!("Điểm hẹn\nTọa độ (21.028511, 105.854165)\n{url}"),
+        format!("Điểm hẹn\nTọa độ (10.0, 106.0)\n<{url}>"),
+        format!("Điểm hẹn\n[Bản đồ]({url})"),
+        format!(
+            "Điểm hẹn\nBản đồ:{}",
+            google_maps_url(21.028511, 105.854165)
+        ),
         format!(
             "Điểm hẹn\nTọa độ (21.028511, 105.854165)\n{}",
             google_maps_url(21.028511, 105.854165)
@@ -77,6 +84,37 @@ fn location_forward_keeps_one_url_when_text_already_contains_a_maps_link() {
         assert_eq!(payload, message.text);
         assert_eq!(payload.matches("https://").count(), 1);
     }
+}
+
+#[test]
+fn location_forward_adds_map_url_when_only_coordinates_or_unrelated_urls_exist() {
+    let map_url = google_maps_url(21.028511, 105.854165);
+    for text in [
+        "Điểm hẹn\nTọa độ (21.028511, 105.854165)".to_string(),
+        "Điểm hẹn\nTọa độ (21.028511, 105.854165)\nhttps://example.invalid/place".to_string(),
+        "Điểm hẹn\nTọa độ (21.028511, 105.854165)\nhttps://www.openstreetmap.org/?mlat=10.0&mlon=106.0".to_string(),
+        format!("Điểm hẹn\nhttps://example.invalid/redirect?target={map_url}"),
+        format!("Điểm hẹn\nhttp://example.invalid/redirect?target={map_url}"),
+    ] {
+        let message = ChatMessage {
+            text,
+            ..location_message()
+        };
+
+        let payload = forward_content_for_message(&message);
+        assert_eq!(payload, format!("{}\n{map_url}", message.text));
+    }
+}
+
+#[test]
+fn location_forward_keeps_matching_map_url_after_an_unrelated_map_url() {
+    let text = "Điểm hẹn\nTọa độ (21.028511, 105.854165)\nhttps://www.google.com/maps?q=10.0,106.0\nhttps://www.openstreetmap.org/?mlat=21.028511&mlon=105.854165";
+    let message = ChatMessage {
+        text: text.into(),
+        ..location_message()
+    };
+
+    assert_eq!(forward_content_for_message(&message), text);
 }
 
 #[test]

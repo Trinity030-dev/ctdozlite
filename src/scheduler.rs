@@ -51,6 +51,110 @@ impl ScheduledDispatchScope {
     }
 }
 
+/// Release retries for claims whose dispatch was rejected before any network send.
+/// The worker retains original database paths so retries survive account transitions.
+#[derive(Clone, Default)]
+pub struct ScheduledClaimReleases {
+    pending: std::collections::BTreeSet<DeferredScheduledClaim>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DeferredScheduledClaim {
+    db_path: String,
+    id: i64,
+    thread_id: String,
+    is_group: bool,
+    text: String,
+    deliver_at: i64,
+    created_at: i64,
+}
+
+impl DeferredScheduledClaim {
+    fn release_if_unchanged(&self) -> Result<bool> {
+        let conn = match Connection::open_with_flags(
+            &self.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        ) {
+            Ok(conn) => conn,
+            Err(_)
+                if std::fs::metadata(&self.db_path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let has_scheduler: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_messages')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_scheduler {
+            return Ok(false);
+        }
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+        )?;
+        let updated = conn.execute(
+            "UPDATE scheduled_messages SET status = 'pending'
+             WHERE id = ?1 AND status = 'sending' AND thread_id = ?2 AND is_group = ?3
+               AND text = ?4 AND deliver_at = ?5 AND created_at = ?6",
+            params![
+                self.id,
+                self.thread_id,
+                self.is_group,
+                self.text,
+                self.deliver_at,
+                self.created_at,
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+}
+
+impl ScheduledClaimReleases {
+    /// Queue only a claim known not to have started sending; repeated requests coalesce.
+    /// Retain its original contents so a replaced database cannot reuse its identifier.
+    pub fn defer_unstarted(&mut self, db_path: &str, item: &ScheduledMessage) {
+        self.pending.insert(DeferredScheduledClaim {
+            db_path: db_path.to_string(),
+            id: item.id,
+            thread_id: item.thread_id.clone(),
+            is_group: item.is_group,
+            text: item.text.clone(),
+            deliver_at: item.deliver_at,
+            created_at: item.created_at,
+        });
+    }
+
+    /// Whether all deferred claims have been released or removed from the scheduler.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Number of claims retained for another release attempt.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Retry each deferred claim once and return the number restored to `pending`.
+    /// Failed updates remain queued; removed databases and changed, canceled, completed
+    /// or already-released claims leave the queue. Never creates a database or schema.
+    /// Call from a blocking worker.
+    pub fn retry_pending(&mut self) -> usize {
+        let mut released = 0;
+        self.pending.retain(|claim| match claim.release_if_unchanged() {
+            Ok(changed) => {
+                released += usize::from(changed);
+                false
+            }
+            Err(_) => true,
+        });
+        released
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulePreset {
     In15Minutes,

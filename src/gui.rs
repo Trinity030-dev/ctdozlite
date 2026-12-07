@@ -43,7 +43,7 @@ pub use messages::{
     compute_video_thumb_size, cover_uv_for, image_file_preview_size, media_source_size,
     parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size, InlineMdRun,
 };
-pub use modals::{map_viewer_wheel_zoom, schedule_editor_target};
+pub use modals::{map_viewer_wheel_zoom, schedule_editor_target, ScheduleEditorState};
 use poll_card::*;
 use stickers::*;
 use theme::*;
@@ -1126,6 +1126,8 @@ pub enum GuiEvent {
     },
     /// An account that is signed in but not shown received new messages.
     BackgroundAccountActivity(crate::background_accounts::BackgroundActivity),
+    /// The switch was rejected; the previous account and its composer remain active.
+    AccountSwitchFailed(String),
     AccountSwitched {
         uin: String,
         name: String,
@@ -2123,6 +2125,8 @@ pub struct ZaloGuiApp {
     /// UIN tài khoản đang dùng trước khi bấm "Thêm tài khoản mới" (#103):
     /// login screen hiện nút quay lại, Hủy → SwitchAccount về uin này.
     pub(crate) pending_add_account_uin: Option<String>,
+    /// Keep the current draft inert until the worker confirms or rejects an account switch.
+    account_switch_pending: bool,
     /// New incoming messages per inactive account, shown as badges in the account menu.
     pub(crate) background_unread: HashMap<String, usize>,
     /// Saved accounts listed in the account menu; refreshed when the menu opens so the
@@ -2368,7 +2372,7 @@ pub struct ZaloGuiApp {
     contacts_search_query: String,
     schedule_modal_open: bool,
     schedule_custom_input: String,
-    schedule_editing_id: Option<i64>,
+    schedule_editor: ScheduleEditorState,
     scheduled_items: Vec<crate::scheduler::ScheduledMessage>,
     phone_sync_progress: f32,
     phone_sync_status: String,
@@ -2637,6 +2641,7 @@ impl ZaloGuiApp {
             user_uin,
             user_avatar,
             pending_add_account_uin: None,
+            account_switch_pending: false,
             background_unread: HashMap::new(),
             account_menu_accounts: Vec::new(),
             has_saved_credentials_cached: has_creds,
@@ -2835,7 +2840,7 @@ impl ZaloGuiApp {
             contacts_search_query: String::new(),
             schedule_modal_open: false,
             schedule_custom_input: String::new(),
-            schedule_editing_id: None,
+            schedule_editor: ScheduleEditorState::default(),
             scheduled_items: crate::scheduler::list_pending_scheduled(&startup_sched_db, None)
                 .unwrap_or_default(),
             phone_sync_progress: 0.0,
@@ -4239,9 +4244,15 @@ impl ZaloGuiApp {
         self.backup_status.clear();
     }
 
-    /// Discard transient composer content and invalidate asynchronous attachment results.
-    fn reset_account_composer(&mut self) {
+    /// Reject attachment preparation started before an account switch was requested.
+    fn invalidate_composer_attachment_work(&mut self) {
         self.composer_attachment_generation = self.composer_attachment_generation.wrapping_add(1);
+    }
+
+    /// Discard transient composer content after a confirmed account transition.
+    fn reset_account_composer(&mut self) {
+        self.account_switch_pending = false;
+        self.invalidate_composer_attachment_work();
         self.input_message.clear();
         self.replying_to = None;
         self.editing_message = None;
@@ -4251,7 +4262,7 @@ impl ZaloGuiApp {
             recorder.cancel();
         }
         self.schedule_modal_open = false;
-        self.schedule_editing_id = None;
+        self.schedule_editor.close();
         self.schedule_custom_input.clear();
         self.composer_sticker_selected = None;
         self.composer_mention_selected = 0;
@@ -5174,6 +5185,10 @@ impl ZaloGuiApp {
                 GuiEvent::LoggedOut => {
                     self.reset_session_ui_after_logout();
                     self.refresh_saved_credentials_cache();
+                }
+                GuiEvent::AccountSwitchFailed(error) => {
+                    self.account_switch_pending = false;
+                    self.show_toast(error);
                 }
                 GuiEvent::AccountSwitched {
                     uin,
@@ -8711,12 +8726,21 @@ impl ZaloGuiApp {
 
     /// Switch the UI to another saved account without scanning a QR code again.
     pub(crate) fn switch_to_saved_account(&mut self, target_uin: String) {
+        if self.account_switch_pending {
+            return;
+        }
         // Pending notes belong to the current account's database; flush before the switch.
         self.flush_group_note_pending();
-        self.reset_account_composer();
+        // A rejected switch keeps this account active, so its draft remains recoverable.
+        self.invalidate_composer_attachment_work();
+        self.account_switch_pending = true;
         self.status_msg = "Đang chuyển tài khoản…".into();
-        if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
+        if !WORKER_TX
+            .get()
+            .is_some_and(|tx| tx.send(WorkerCmd::SwitchAccount { target_uin }).is_ok())
+        {
+            self.account_switch_pending = false;
+            self.show_toast("Không thể khởi động chuyển tài khoản. Vui lòng thử lại.");
         }
     }
 
@@ -8864,6 +8888,9 @@ impl ZaloGuiApp {
     /// Queue whatever the clipboard holds: copied files first (decoded on the worker),
     /// otherwise a raw bitmap. Returns `false` when there is nothing attachable.
     fn paste_clipboard_attachments(&mut self, ctx: &egui::Context) -> bool {
+        if self.account_switch_pending {
+            return false;
+        }
         let files = attachments::read_clipboard_file_list();
         if !files.is_empty() {
             if let Some(tx) = WORKER_TX.get() {

@@ -1,6 +1,6 @@
 use eframe::egui::{self, Event, Modifiers, MouseWheelUnit, Pos2, RawInput, Rect, Vec2};
 use zalo_rust::chat::Thread;
-use zalo_rust::gui::{map_viewer_wheel_zoom, schedule_editor_target};
+use zalo_rust::gui::{map_viewer_wheel_zoom, schedule_editor_target, ScheduleEditorState};
 use zalo_rust::scheduler::ScheduledMessage;
 
 fn scheduled_for_group() -> ScheduledMessage {
@@ -47,6 +47,61 @@ fn schedule_editor_does_not_substitute_selected_thread_when_edited_item_disappea
         Some(("group-b".into(), "Group B".into(), true))
     );
     assert_eq!(schedule_editor_target(None, &[], None), None);
+}
+
+#[test]
+fn schedule_edit_uses_its_own_text_when_another_chat_has_a_draft() {
+    let mut composer = String::from("Draft for person A");
+    let mut editor = ScheduleEditorState::default();
+    editor.edit(&scheduled_for_group());
+
+    assert_eq!(editor.editing_id(), Some(7));
+    assert_eq!(editor.text(&composer), "Scheduled text");
+    *editor.text_mut(&mut composer) = "Changed schedule for group B".into();
+
+    assert_eq!(editor.text(&composer), "Changed schedule for group B");
+    assert_eq!(composer, "Draft for person A");
+}
+
+#[test]
+fn missing_schedule_discards_its_edit_without_leaving_text_in_the_chat_composer() {
+    let mut composer = String::from("Draft for person A");
+    let mut editor = ScheduleEditorState::default();
+    let item = scheduled_for_group();
+    editor.edit(&item);
+    *editor.text_mut(&mut composer) = "Private schedule for group B".into();
+
+    assert!(!editor.discard_missing(&[item]));
+    assert_eq!(editor.editing_id(), Some(7));
+    assert!(editor.discard_missing(&[]));
+    assert_eq!(editor.editing_id(), None);
+    assert_eq!(editor.text(&composer), "Draft for person A");
+    assert_eq!(composer, "Draft for person A");
+}
+
+#[test]
+fn closing_schedule_edit_preserves_the_original_chat_draft() {
+    let mut composer = String::from("Draft for person A");
+    let mut editor = ScheduleEditorState::default();
+    editor.edit(&scheduled_for_group());
+    editor.text_mut(&mut composer).push_str(" changed");
+
+    editor.close();
+
+    assert_eq!(editor.editing_id(), None);
+    assert_eq!(editor.text(&composer), "Draft for person A");
+    assert_eq!(composer, "Draft for person A");
+}
+
+#[test]
+fn creating_a_schedule_uses_the_current_chat_draft() {
+    let mut composer = String::from("New schedule for person A");
+    let mut editor = ScheduleEditorState::default();
+    editor.text_mut(&mut composer).push_str(" changed");
+
+    assert_eq!(editor.editing_id(), None);
+    assert_eq!(editor.text(&composer), "New schedule for person A changed");
+    assert_eq!(composer, "New schedule for person A changed");
 }
 
 fn wheel_frames(

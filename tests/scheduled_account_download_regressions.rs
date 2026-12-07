@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zalo_rust::account_manager;
 use zalo_rust::gui::WorkerCmd;
-use zalo_rust::scheduler::{self, ScheduledDispatchScope};
+use zalo_rust::scheduler::{self, ScheduledClaimReleases, ScheduledDispatchScope};
 use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::storage_manager::{attachment_download_dir, write_unique_file_atomic};
 
@@ -41,23 +41,53 @@ fn session_for(uin: &str) -> Session {
     session
 }
 
-#[tokio::test]
-async fn switched_session_cannot_dispatch_claims_and_unstarted_messages_remain_pending() {
-    let scratch = ScratchDir::new();
-    let db = scratch.path().join("account-A.db");
-    let db = db.to_str().unwrap();
-    account_manager::set_active_uin("account-A");
-    let scope = ScheduledDispatchScope::capture();
-    let item = scheduler::schedule_message(
+// Account activation is process-global, so these tests must share one serialized lifetime.
+static ACCOUNT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ActiveAccountGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+    previous_uin: String,
+}
+
+impl ActiveAccountGuard {
+    async fn new(uin: &str) -> Self {
+        let lock = ACCOUNT_TEST_LOCK.lock().await;
+        let previous_uin = account_manager::active_uin();
+        account_manager::set_active_uin(uin);
+        Self {
+            _lock: lock,
+            previous_uin,
+        }
+    }
+}
+
+impl Drop for ActiveAccountGuard {
+    fn drop(&mut self) {
+        account_manager::set_active_uin(&self.previous_uin);
+    }
+}
+
+fn scheduled_message(db: &str, recipient: &str) -> scheduler::ScheduledMessage {
+    scheduler::schedule_message(
         db,
-        "recipient-A",
-        "Recipient A",
+        recipient,
+        "Test recipient",
         false,
-        "Only account A may send this",
+        "Only the originating account may send this",
         1001,
         1000,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn scheduled_claims_remain_pending_when_waited_session_changes_accounts() {
+    let _account = ActiveAccountGuard::new("account-A").await;
+    let scratch = ScratchDir::new();
+    let db = scratch.path().join("account-A.db");
+    let db = db.to_str().unwrap();
+    let scope = ScheduledDispatchScope::capture();
+    let item = scheduled_message(db, "recipient-A");
     let due = scheduler::claim_due_scheduled_messages(db, 1002).unwrap();
     assert_eq!(due.len(), 1);
     let shared = std::sync::Arc::new(tokio::sync::Mutex::new(session_for("account-A")));
@@ -75,12 +105,26 @@ async fn switched_session_cannot_dispatch_claims_and_unstarted_messages_remain_p
         !check.await.unwrap(),
         "a replacement account must not send account A's claimed text"
     );
-    assert!(scheduler::release_claimed_scheduled_message(db, item.id).unwrap());
+    let mut releases = ScheduledClaimReleases::default();
+    releases.defer_unstarted(db, &item);
+    assert_eq!(releases.retry_pending(), 1);
+    assert!(releases.is_empty());
     let remaining = scheduler::list_pending_scheduled(db, None).unwrap();
     assert_eq!(remaining[0].status, "pending");
     assert_eq!(remaining[0].thread_id, "recipient-A");
-    assert_eq!(remaining[0].text, "Only account A may send this");
+    assert_eq!(remaining[0].text, item.text);
+    account_manager::set_active_uin("account-A");
+    assert_eq!(
+        scheduler::claim_due_scheduled_messages(db, 1003)
+            .unwrap()
+            .len(),
+        1
+    );
+}
 
+#[tokio::test]
+async fn submitted_scope_rejects_session_when_account_differs() {
+    let _account = ActiveAccountGuard::new("account-B").await;
     let scope_b = ScheduledDispatchScope::capture();
     assert!(scope_b.matches_session(&session_for("account-B")));
     assert!(
@@ -88,13 +132,23 @@ async fn switched_session_cannot_dispatch_claims_and_unstarted_messages_remain_p
             .matches_session(&session_for("account-B")),
         "a delayed attachment command must retain its originating account"
     );
+}
+
+#[tokio::test]
+async fn submitted_scope_rejects_batch_when_same_account_is_reactivated() {
+    let _account = ActiveAccountGuard::new("account-B").await;
+    let scope_b = ScheduledDispatchScope::capture();
     account_manager::set_active_uin("account-A");
     account_manager::set_active_uin("account-B");
     assert!(
         !scope_b.matches_session(&session_for("account-B")),
         "switching away and back invalidates an old batch"
     );
-    account_manager::set_active_uin("account-A");
+}
+
+#[tokio::test]
+async fn attachment_batch_scope_rejects_remaining_sends_when_account_switches() {
+    let _account = ActiveAccountGuard::new("account-A").await;
     let batch_scope = ScheduledDispatchScope::capture_for_account("account-A");
     let batch_session = session_for("account-A");
     assert!(batch_scope.matches_session(&batch_session));
@@ -104,8 +158,11 @@ async fn switched_session_cannot_dispatch_claims_and_unstarted_messages_remain_p
         "switching after one attachment prevents dispatch of the remaining batch and caption"
     );
     assert!(!batch_scope.matches_session(&session_for("account-B")));
-    account_manager::set_active_uin("account-A");
+}
 
+#[tokio::test]
+async fn queued_attachment_command_retains_scope_when_account_is_reactivated() {
+    let _account = ActiveAccountGuard::new("account-A").await;
     let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
     assert!(command_tx
         .send(WorkerCmd::SendAttachments {
@@ -129,23 +186,197 @@ async fn switched_session_cannot_dispatch_claims_and_unstarted_messages_remain_p
     );
     assert!(ScheduledDispatchScope::capture_for_account("account-A")
         .matches_session(&session_for("account-A")));
+}
 
+#[tokio::test]
+async fn failed_claim_release_retries_original_database_when_account_changes() {
+    let _account = ActiveAccountGuard::new("account-A").await;
+    let scratch = ScratchDir::new();
+    let db_a_path = scratch.path().join("account-A.db");
+    let db_a = db_a_path.to_str().unwrap();
+    let db_b_path = scratch.path().join("account-B.db");
+    let db_b = db_b_path.to_str().unwrap();
+    let item_a = scheduled_message(db_a, "recipient-A");
+    let active_a = scheduled_message(db_a, "recipient-active-A");
+    let item_b = scheduled_message(db_b, "recipient-B");
     assert_eq!(
-        scheduler::claim_due_scheduled_messages(db, 1003)
+        item_a.id, item_b.id,
+        "IDs are local to each account database"
+    );
+    assert_eq!(
+        scheduler::claim_due_scheduled_messages(db_a, 1002)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        scheduler::claim_due_scheduled_messages(db_b, 1002)
             .unwrap()
             .len(),
         1
     );
-    scheduler::mark_scheduled_sent(db, item.id).unwrap();
-    assert!(!scheduler::release_claimed_scheduled_message(db, item.id).unwrap());
-    assert!(scheduler::list_pending_scheduled(db, None)
-        .unwrap()
-        .is_empty());
+
+    // A real failed SQLite UPDATE makes the retry path deterministic without a timing race.
+    let conn = rusqlite::Connection::open(db_a).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_claim_release
+         BEFORE UPDATE OF status ON scheduled_messages
+         WHEN OLD.status = 'sending' AND NEW.status = 'pending'
+         BEGIN SELECT RAISE(FAIL, 'injected release write failure'); END;",
+    )
+    .unwrap();
+    let mut releases = ScheduledClaimReleases::default();
+    releases.defer_unstarted(db_a, &item_a);
+    releases.defer_unstarted(db_a, &item_a);
+    assert_eq!(releases.pending_count(), 1);
+    assert_eq!(releases.retry_pending(), 0);
+    assert_eq!(releases.pending_count(), 1);
+    assert_eq!(
+        scheduler::list_pending_scheduled(db_a, None).unwrap()[0].status,
+        "sending"
+    );
+
     account_manager::set_active_uin("");
+    assert_eq!(releases.retry_pending(), 0);
+    assert_eq!(releases.pending_count(), 1);
+
+    account_manager::set_active_uin("account-B");
+    conn.execute_batch("DROP TRIGGER reject_claim_release;")
+        .unwrap();
+    assert_eq!(releases.retry_pending(), 1);
+    assert!(releases.is_empty());
+    let restored = scheduler::list_pending_scheduled(db_a, None).unwrap();
+    assert_eq!(restored[0].status, "pending");
+    assert_eq!(restored[0].thread_id, "recipient-A");
+    assert_eq!(restored[1].id, active_a.id);
+    assert_eq!(restored[1].status, "sending");
+    assert_eq!(
+        scheduler::list_pending_scheduled(db_b, None).unwrap()[0].status,
+        "sending"
+    );
+    assert_eq!(
+        scheduler::claim_due_scheduled_messages(db_a, 1003)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
-fn configured_download_directory_preserves_account_isolation_names_and_collisions() {
+fn release_retries_discard_claims_when_completed_canceled_or_pending() {
+    let scratch = ScratchDir::new();
+    let db_path = scratch.path().join("scheduler.db");
+    let db = db_path.to_str().unwrap();
+    let completed = scheduled_message(db, "recipient-completed");
+    let canceled = scheduled_message(db, "recipient-canceled");
+    let pending = scheduled_message(db, "recipient-pending");
+    assert_eq!(
+        scheduler::claim_due_scheduled_messages(db, 1002)
+            .unwrap()
+            .len(),
+        3
+    );
+    let mut releases = ScheduledClaimReleases::default();
+    for item in [&completed, &canceled, &pending] {
+        releases.defer_unstarted(db, item);
+    }
+    scheduler::mark_scheduled_sent(db, completed.id).unwrap();
+    assert!(scheduler::cancel_scheduled_message(db, canceled.id).unwrap());
+    assert!(scheduler::release_claimed_scheduled_message(db, pending.id).unwrap());
+    assert_eq!(releases.retry_pending(), 0);
+    assert!(releases.is_empty());
+    let remaining = scheduler::list_pending_scheduled(db, None).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, pending.id);
+    assert_eq!(remaining[0].status, "pending");
+    assert!(!scheduler::release_claimed_scheduled_message(db, completed.id).unwrap());
+    scheduler::mark_scheduled_sent(db, pending.id).unwrap();
+    assert!(scheduler::list_pending_scheduled(db, None)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn release_retry_does_not_recreate_a_removed_account_database() {
+    let scratch = ScratchDir::new();
+    let db_path = scratch.path().join("removed-account.db");
+    let db = db_path.to_str().unwrap();
+    let item = scheduled_message(db, "recipient-A");
+    scheduler::claim_due_scheduled_messages(db, 1002).unwrap();
+    let mut releases = ScheduledClaimReleases::default();
+    releases.defer_unstarted(db, &item);
+
+    std::fs::remove_file(&db_path).unwrap();
+
+    assert_eq!(releases.retry_pending(), 0);
+    assert!(releases.is_empty());
+    assert!(
+        !db_path.exists(),
+        "a deleted account's database stays deleted"
+    );
+}
+
+#[test]
+fn release_retry_does_not_recreate_a_removed_scheduler_table() {
+    let scratch = ScratchDir::new();
+    let db_path = scratch.path().join("removed-scheduler.db");
+    let db = db_path.to_str().unwrap();
+    let item = scheduled_message(db, "recipient-A");
+    scheduler::claim_due_scheduled_messages(db, 1002).unwrap();
+    let mut releases = ScheduledClaimReleases::default();
+    releases.defer_unstarted(db, &item);
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch("DROP TABLE scheduled_messages;")
+        .unwrap();
+
+    assert_eq!(releases.retry_pending(), 0);
+    assert!(releases.is_empty());
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_messages'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(table_count, 0);
+}
+
+#[test]
+fn release_retry_does_not_reset_a_new_claim_when_a_replaced_database_reuses_its_id() {
+    let scratch = ScratchDir::new();
+    let db_path = scratch.path().join("replaced-account.db");
+    let db = db_path.to_str().unwrap();
+    let original = scheduled_message(db, "recipient-A");
+    scheduler::claim_due_scheduled_messages(db, 1002).unwrap();
+    let mut releases = ScheduledClaimReleases::default();
+    releases.defer_unstarted(db, &original);
+    std::fs::remove_file(&db_path).unwrap();
+
+    let replacement = scheduler::schedule_message(
+        db,
+        &original.thread_id,
+        &original.thread_name,
+        original.is_group,
+        &original.text,
+        2001,
+        2000,
+    )
+    .unwrap();
+    assert_eq!(replacement.id, original.id);
+    scheduler::claim_due_scheduled_messages(db, 2002).unwrap();
+
+    assert_eq!(releases.retry_pending(), 0);
+    assert!(releases.is_empty());
+    let remaining = scheduler::list_pending_scheduled(db, None).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, replacement.id);
+    assert_eq!(remaining[0].created_at, 2000);
+    assert_eq!(remaining[0].deliver_at, 2001);
+    assert_eq!(remaining[0].status, "sending");
+}
+
+#[test]
+fn download_destinations_remain_isolated_when_accounts_use_the_same_directory() {
     let scratch = ScratchDir::new();
     let chosen = scratch.path().join("Chosen downloads");
     let chosen_str = chosen.to_str().unwrap();
@@ -153,18 +384,38 @@ fn configured_download_directory_preserves_account_isolation_names_and_collision
     let account_b = attachment_download_dir(chosen_str, "account-B").unwrap();
     assert_eq!(account_a, chosen.join("account-A"));
     assert_eq!(account_b, chosen.join("account-B"));
+    let name = "report.pdf";
+    let (first_name, first_path) = write_unique_file_atomic(&account_a, name, b"A first").unwrap();
+    let (other_name, other_path) = write_unique_file_atomic(&account_b, name, b"B first").unwrap();
+    assert_eq!(first_name, "report.pdf");
+    assert_eq!(other_name, "report.pdf");
+    assert_eq!(std::fs::read(&first_path).unwrap(), b"A first");
+    assert_eq!(std::fs::read(&other_path).unwrap(), b"B first");
+    assert_eq!(Path::new(&first_path).parent(), Some(account_a.as_path()));
+    assert_eq!(Path::new(&other_path).parent(), Some(account_b.as_path()));
+}
+
+#[test]
+fn download_names_and_contents_are_preserved_when_a_filename_collides() {
+    let scratch = ScratchDir::new();
+    let chosen = scratch.path().join("Chosen downloads");
+    let account_a = attachment_download_dir(chosen.to_str().unwrap(), "account-A").unwrap();
     let name = zalo_rust::chat::resolve_attachment_file_name(Some("report.pdf (128 KB)"), "", "");
     let (first_name, first_path) = write_unique_file_atomic(&account_a, &name, b"A first").unwrap();
     let (second_name, second_path) =
         write_unique_file_atomic(&account_a, &name, b"A second").unwrap();
-    let (other_name, other_path) = write_unique_file_atomic(&account_b, &name, b"B first").unwrap();
     assert_eq!(first_name, "report.pdf");
     assert_eq!(second_name, "report (1).pdf");
-    assert_eq!(other_name, "report.pdf");
     assert_eq!(std::fs::read(&first_path).unwrap(), b"A first");
     assert_eq!(std::fs::read(&second_path).unwrap(), b"A second");
-    assert_eq!(std::fs::read(&other_path).unwrap(), b"B first");
-    assert_eq!(Path::new(&first_path).parent(), Some(account_a.as_path()));
+}
+
+#[test]
+fn download_paths_remain_contained_when_names_or_account_ids_attempt_traversal() {
+    let scratch = ScratchDir::new();
+    let chosen = scratch.path().join("Chosen downloads");
+    let chosen_str = chosen.to_str().unwrap();
+    let account_a = attachment_download_dir(chosen_str, "account-A").unwrap();
     let hostile =
         zalo_rust::chat::resolve_attachment_file_name(Some("../outside\\file.pdf"), "", "");
     let (_, hostile_path) = write_unique_file_atomic(&account_a, &hostile, b"safe").unwrap();

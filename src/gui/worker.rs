@@ -2064,8 +2064,37 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         let mut tick = tokio::time::interval(Duration::from_secs(2));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         let mut recovered_dbs = std::collections::HashSet::<String>::new();
+                        let mut claim_releases = crate::scheduler::ScheduledClaimReleases::default();
                         loop {
                             tick.tick().await;
+                            if !claim_releases.is_empty() {
+                                // Retry the original account's unstarted claims even while signed out.
+                                // Keep the original queue if the blocking task cannot complete.
+                                let mut retry_releases = claim_releases.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    let released = retry_releases.retry_pending();
+                                    (retry_releases, released)
+                                })
+                                .await
+                                {
+                                    Ok((remaining, released)) => {
+                                        claim_releases = remaining;
+                                        if released > 0 {
+                                            let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
+                                            ctx_sched.request_repaint();
+                                        }
+                                        if !claim_releases.is_empty() {
+                                            let _ = gui_tx_sched.send(GuiEvent::StatusUpdate(
+                                                "⚠️ Chưa thể hoãn tin nhắn hẹn giờ, sẽ tự thử lại".into(),
+                                            ));
+                                            ctx_sched.request_repaint();
+                                        }
+                                    }
+                                    Err(error) => {
+                                        crate::logger::log_error("gui::release_scheduled_claims", &error.to_string());
+                                    }
+                                }
+                            }
                             let scope = crate::scheduler::ScheduledDispatchScope::capture();
                             if scope.account_uin().is_empty() {
                                 continue;
@@ -2091,16 +2120,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let s = s_sched.lock().await.clone();
                             for item in due {
                                 if !scope.matches_session(&s) {
-                                    if crate::scheduler::release_claimed_scheduled_message(
-                                        &db_path,
-                                        item.id,
-                                    )
-                                    .is_err()
-                                    {
-                                        let _ = gui_tx_sched.send(GuiEvent::StatusUpdate(
-                                            "⚠️ Không thể hoãn tin nhắn hẹn giờ sau khi chuyển tài khoản".into(),
-                                        ));
-                                    }
+                                    claim_releases.defer_unstarted(&db_path, &item);
                                     continue;
                                 }
                                 let client_id = crate::chat::next_client_message_id();
@@ -3027,7 +3047,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default()
                             };
                             if let Err(e) = crate::account_manager::switch_to_account(&cur_uin, &target_uin) {
-                                let _ = gui_tx.send(GuiEvent::StatusUpdate(format!("⚠️ Lỗi chuyển tài khoản: {e}")));
+                                let _ = gui_tx.send(GuiEvent::AccountSwitchFailed(format!("⚠️ Lỗi chuyển tài khoản: {e}")));
                                 egui_ctx.request_repaint();
                             } else {
                                 if let Ok(mut kt) = KNOWN_THREADS.lock() {
@@ -3036,6 +3056,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 reset_archived_chat_version();
                                 crate::history_sync::reset_for_account_switch();
                                 let mut s = session.lock().await;
+                                let previous_session = s.clone();
                                 if s.load_from_file("session.json").is_ok() {
                                     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
                                     let name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_default();
@@ -3064,6 +3085,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if let Some(wtx) = WORKER_TX.get() {
                                         let _ = wtx.send(WorkerCmd::RefreshThreads);
                                     }
+                                } else {
+                                    // A malformed target snapshot must not destroy the usable session.
+                                    *s = previous_session;
+                                    crate::account_manager::set_active_uin(&cur_uin);
+                                    if let Err(error) = s.save_to_file("session.json") {
+                                        crate::logger::log_error("gui::switch_account_restore", &error.to_string());
+                                    }
+                                    drop(s);
+                                    let _ = gui_tx.send(GuiEvent::AccountSwitchFailed(
+                                        "Không thể đọc phiên của tài khoản đã chọn. Bản nháp hiện tại được giữ lại.".into(),
+                                    ));
                                 }
                                 egui_ctx.request_repaint();
                             }
