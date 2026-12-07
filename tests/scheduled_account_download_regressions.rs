@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zalo_rust::account_manager;
 use zalo_rust::gui::WorkerCmd;
-use zalo_rust::scheduler::{self, ScheduledClaimReleases, ScheduledDispatchScope};
+use zalo_rust::scheduler::{
+    self, ScheduledClaimReleases, ScheduledDispatchScope, MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS,
+};
 use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::storage_manager::{attachment_download_dir, write_unique_file_atomic};
 
@@ -294,6 +296,108 @@ fn release_retries_discard_claims_when_completed_canceled_or_pending() {
     assert!(scheduler::list_pending_scheduled(db, None)
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn release_retries_preserve_locked_claims_when_another_database_is_writable() {
+    let scratch = ScratchDir::new();
+    let locked_path = scratch.path().join("a-locked.db");
+    let locked_db = locked_path.to_str().unwrap();
+    let ready_path = scratch.path().join("b-ready.db");
+    let ready_db = ready_path.to_str().unwrap();
+    let locked_items = [
+        scheduled_message(locked_db, "recipient-locked-1"),
+        scheduled_message(locked_db, "recipient-locked-2"),
+    ];
+    let ready_item = scheduled_message(ready_db, "recipient-ready");
+    scheduler::claim_due_scheduled_messages(locked_db, 1002).unwrap();
+    scheduler::claim_due_scheduled_messages(ready_db, 1002).unwrap();
+    let lock = rusqlite::Connection::open(locked_db).unwrap();
+    lock.execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;")
+        .unwrap();
+    let mut releases = ScheduledClaimReleases::default();
+    for item in &locked_items {
+        releases.defer_unstarted(locked_db, item);
+    }
+    releases.defer_unstarted(ready_db, &ready_item);
+
+    assert_eq!(releases.retry_pending(), 1);
+    assert_eq!(releases.pending_count(), locked_items.len());
+    assert_eq!(
+        scheduler::list_pending_scheduled(ready_db, None).unwrap()[0].status,
+        "pending"
+    );
+    assert!(scheduler::list_pending_scheduled(locked_db, None)
+        .unwrap()
+        .iter()
+        .all(|item| item.status == "sending"));
+
+    lock.execute_batch("ROLLBACK;").unwrap();
+    assert_eq!(releases.retry_pending(), locked_items.len());
+    assert!(releases.is_empty());
+    assert!(scheduler::list_pending_scheduled(locked_db, None)
+        .unwrap()
+        .iter()
+        .all(|item| item.status == "pending"));
+}
+
+#[test]
+fn release_retries_bound_successful_attempts_when_the_queue_exceeds_one_pass() {
+    let scratch = ScratchDir::new();
+    let db_path = scratch.path().join("batch.db");
+    let db = db_path.to_str().unwrap();
+    let mut releases = ScheduledClaimReleases::default();
+    for index in 0..MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS + 2 {
+        let item = scheduled_message(db, &format!("recipient-{index}"));
+        releases.defer_unstarted(db, &item);
+    }
+    scheduler::claim_due_scheduled_messages(db, 1002).unwrap();
+
+    assert_eq!(
+        releases.retry_pending(),
+        MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS
+    );
+    assert_eq!(releases.pending_count(), 2);
+    assert_eq!(releases.retry_pending(), 2);
+    assert!(releases.is_empty());
+}
+
+#[test]
+fn release_retries_rotate_past_failed_databases_when_a_later_claim_is_ready() {
+    let scratch = ScratchDir::new();
+    let mut locks = Vec::new();
+    let mut releases = ScheduledClaimReleases::default();
+    for index in 0..MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS {
+        let db_path = scratch.path().join(format!("a-locked-{index:02}.db"));
+        let db = db_path.to_str().unwrap();
+        let item = scheduled_message(db, "recipient-locked");
+        scheduler::claim_due_scheduled_messages(db, 1002).unwrap();
+        let lock = rusqlite::Connection::open(db).unwrap();
+        lock.execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;")
+            .unwrap();
+        locks.push(lock);
+        releases.defer_unstarted(db, &item);
+    }
+    let ready_path = scratch.path().join("b-ready.db");
+    let ready_db = ready_path.to_str().unwrap();
+    let ready_item = scheduled_message(ready_db, "recipient-ready");
+    scheduler::claim_due_scheduled_messages(ready_db, 1002).unwrap();
+    releases.defer_unstarted(ready_db, &ready_item);
+
+    assert_eq!(releases.retry_pending(), 0);
+    assert_eq!(
+        releases.pending_count(),
+        MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS + 1
+    );
+    assert_eq!(releases.retry_pending(), 1);
+    assert_eq!(
+        releases.pending_count(),
+        MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS
+    );
+    assert_eq!(
+        scheduler::list_pending_scheduled(ready_db, None).unwrap()[0].status,
+        "pending"
+    );
 }
 
 #[test]

@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DB_PATH: &str = "zalo_history.db";
 
+/// Maximum claim/database attempts in one best-effort deferred release pass.
+pub const MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS: usize = 8;
+
 /// The account generation that owns a submitted send or claimed scheduled-message batch.
 #[derive(Debug)]
 pub struct ScheduledDispatchScope {
@@ -56,6 +59,7 @@ impl ScheduledDispatchScope {
 #[derive(Clone, Default)]
 pub struct ScheduledClaimReleases {
     pending: std::collections::BTreeSet<DeferredScheduledClaim>,
+    retry_after: Option<DeferredScheduledClaim>,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,7 +88,9 @@ impl DeferredScheduledClaim {
             }
             Err(error) => return Err(error.into()),
         };
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        // Deferred releases run before active-account polling. A locked database yields
+        // immediately; the retained claim gets another attempt on a later two-second tick.
+        conn.busy_timeout(std::time::Duration::ZERO)?;
         let has_scheduler: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_messages')",
             [],
@@ -138,19 +144,57 @@ impl ScheduledClaimReleases {
         self.pending.len()
     }
 
-    /// Retry each deferred claim once and return the number restored to `pending`.
+    /// Retry at most [`MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS`] claims and return the
+    /// number restored to `pending`. A failed database is skipped for the rest of this pass;
+    /// a rotating cursor lets later databases progress despite persistent failures.
     /// Failed updates remain queued; removed databases and changed, canceled, completed
     /// or already-released claims leave the queue. Never creates a database or schema.
     /// Call from a blocking worker.
     pub fn retry_pending(&mut self) -> usize {
         let mut released = 0;
-        self.pending.retain(|claim| match claim.release_if_unchanged() {
-            Ok(changed) => {
-                released += usize::from(changed);
-                false
+        let mut attempts = 0;
+        let mut failed_dbs = std::collections::BTreeSet::new();
+        let mut finished = Vec::new();
+        let mut retry_after = None;
+        let ordered = self
+            .pending
+            .iter()
+            .filter(|claim| match self.retry_after.as_ref() {
+                Some(after) => *claim > after,
+                None => true,
+            })
+            .chain(self.pending.iter().filter(|claim| {
+                self.retry_after
+                    .as_ref()
+                    .is_some_and(|after| *claim <= after)
+            }));
+        for claim in ordered {
+            if attempts == MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS {
+                break;
             }
-            Err(_) => true,
-        });
+            if failed_dbs.contains(&claim.db_path) {
+                continue;
+            }
+            attempts += 1;
+            retry_after = Some(claim.clone());
+            match claim.release_if_unchanged() {
+                Ok(changed) => {
+                    released += usize::from(changed);
+                    finished.push(claim.clone());
+                }
+                Err(_) => {
+                    failed_dbs.insert(claim.db_path.clone());
+                }
+            }
+        }
+        for claim in finished {
+            self.pending.remove(&claim);
+        }
+        self.retry_after = if self.pending.is_empty() {
+            None
+        } else {
+            retry_after
+        };
         released
     }
 }
