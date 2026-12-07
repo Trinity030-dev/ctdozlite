@@ -11,6 +11,46 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_DB_PATH: &str = "zalo_history.db";
 
+/// The account generation that owns a submitted send or claimed scheduled-message batch.
+#[derive(Debug)]
+pub struct ScheduledDispatchScope {
+    uin: String,
+    epoch: u64,
+}
+
+impl ScheduledDispatchScope {
+    /// Capture account ownership before selecting the scheduler database.
+    pub fn capture() -> Self {
+        let epoch = crate::account_manager::account_epoch();
+        let uin = crate::account_manager::active_uin();
+        Self { uin, epoch }
+    }
+
+    /// Bind a queued send to the submitting account before the worker can be delayed.
+    pub fn capture_for_account(account_uin: &str) -> Self {
+        Self {
+            uin: account_uin.to_string(),
+            epoch: crate::account_manager::account_epoch(),
+        }
+    }
+
+    /// Account that owns this submitted send or scheduler batch.
+    pub fn account_uin(&self) -> &str {
+        &self.uin
+    }
+
+    /// Reject a replacement session and any switch away from this batch's generation.
+    pub fn matches_session(&self, session: &crate::session::Session) -> bool {
+        !self.uin.is_empty()
+            && session
+                .login
+                .as_ref()
+                .is_some_and(|login| login.uin == self.uin)
+            && crate::account_manager::active_uin() == self.uin
+            && crate::account_manager::account_epoch() == self.epoch
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulePreset {
     In15Minutes,
@@ -512,6 +552,19 @@ pub fn mark_scheduled_sent(db_path: &str, id: i64) -> Result<()> {
     let conn = open_scheduler_db(db_path)?;
     conn.execute("DELETE FROM scheduled_messages WHERE id = ?1", params![id])?;
     Ok(())
+}
+
+/// Return an unstarted claim to the pending queue after an account switch.
+///
+/// # Errors
+/// Returns an error if opening or updating the scheduler database fails.
+pub fn release_claimed_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
+    let conn = open_scheduler_db(db_path)?;
+    let updated = conn.execute(
+        "UPDATE scheduled_messages SET status = 'pending' WHERE id = ?1 AND status = 'sending'",
+        params![id],
+    )?;
+    Ok(updated > 0)
 }
 
 /// Record failure on a scheduled message so the user can see the error and retry or edit.

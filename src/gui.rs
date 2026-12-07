@@ -37,11 +37,13 @@ mod windows_tray;
 pub(crate) mod worker;
 pub(crate) mod workspace;
 
+pub use attachments::ComposerAttachmentScope;
+use messages::*;
 pub use messages::{
     compute_video_thumb_size, cover_uv_for, image_file_preview_size, media_source_size,
     parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size, InlineMdRun,
 };
-use messages::*;
+pub use modals::{map_viewer_wheel_zoom, schedule_editor_target};
 use poll_card::*;
 use stickers::*;
 use theme::*;
@@ -795,6 +797,14 @@ pub enum GuiEvent {
         text: String,
         msg_id: String,
     },
+    /// A completed scheduled send, bound to the account that dispatched it.
+    ScheduledMessageSent {
+        account_uin: String,
+        client_message_id: String,
+        thread_id: String,
+        text: String,
+        msg_id: String,
+    },
     StickerSent {
         client_message_id: String,
         thread_id: String,
@@ -807,8 +817,24 @@ pub enum GuiEvent {
         thread_id: String,
         msg: ChatMessage,
     },
+    /// A completed attachment send, bound to the account that dispatched it.
+    AccountAttachmentSent {
+        account_uin: String,
+        thread_id: String,
+        msg: ChatMessage,
+    },
+    /// An attachment failure that can restore a draft only for its original account.
+    AccountAttachmentSendFailed {
+        account_uin: String,
+        thread_id: String,
+        text: String,
+        error: String,
+    },
     /// Files resolved by a picker, paste or drop, ready to join the composer queue.
-    AttachmentsPrepared(attachments::PreparedBatch),
+    AttachmentsPrepared {
+        scope: ComposerAttachmentScope,
+        batch: attachments::PreparedBatch,
+    },
     StickerImageReady {
         key: String,
         image: egui::ColorImage,
@@ -922,6 +948,7 @@ pub enum GuiEvent {
         error: Option<String>,
     },
     ScreenshotCaptured {
+        scope: ComposerAttachmentScope,
         path: std::path::PathBuf,
         width: u32,
         height: u32,
@@ -1430,7 +1457,7 @@ impl ChatFolder {
     }
 }
 
-/// Tin đang sửa (WaveA3): editor mở với text cũ; Enter = recall cũ + gửi mới.
+/// Original message and suspended composer draft while an edit is active.
 #[derive(Debug, Clone)]
 pub(crate) struct EditingMessage {
     pub thread_id: String,
@@ -1439,6 +1466,27 @@ pub(crate) struct EditingMessage {
     pub msg_ts: i64,
     pub old_text: String,
     pub draft: String,
+}
+
+/// Build a replacement only for a changed, nonempty edit in its original thread.
+/// Unchanged or stale edits never become ordinary message sends.
+pub fn edit_message_command(
+    thread_id: &str,
+    edited_thread_id: &str,
+    is_group: bool,
+    old_msg: ChatMessage,
+    new_text: &str,
+) -> Option<WorkerCmd> {
+    let new_text = new_text.trim();
+    if thread_id != edited_thread_id || new_text.is_empty() || new_text == old_msg.text.trim() {
+        return None;
+    }
+    Some(WorkerCmd::EditMessageCommit {
+        to_id: thread_id.to_string(),
+        is_group,
+        old_msg,
+        new_text: new_text.to_string(),
+    })
 }
 /// Display mode for the floating notification bubble near the system tray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -2193,6 +2241,8 @@ pub struct ZaloGuiApp {
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
     /// [`attachments::MAX_PENDING_ATTACHMENTS`].
     pending_attachments: Vec<attachments::PendingAttachment>,
+    /// Invalidates picker, drop, paste and screenshot work after an account transition.
+    composer_attachment_generation: u64,
     unread_counts: HashMap<String, usize>,
     reaction_unread_counts: HashMap<String, usize>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
@@ -2686,6 +2736,7 @@ impl ZaloGuiApp {
             dismissed_mention_suggest_for: String::new(),
             composer_focus_pending: false,
             pending_attachments: Vec::new(),
+            composer_attachment_generation: 0,
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
             notified_msg_ids: HashSet::new(),
@@ -4188,8 +4239,38 @@ impl ZaloGuiApp {
         self.backup_status.clear();
     }
 
+    /// Discard transient composer content and invalidate asynchronous attachment results.
+    fn reset_account_composer(&mut self) {
+        self.composer_attachment_generation = self.composer_attachment_generation.wrapping_add(1);
+        self.input_message.clear();
+        self.replying_to = None;
+        self.editing_message = None;
+        self.edit_history_open = None;
+        self.pending_attachments.clear();
+        if let Some(recorder) = self.voice_recorder.take() {
+            recorder.cancel();
+        }
+        self.schedule_modal_open = false;
+        self.schedule_editing_id = None;
+        self.schedule_custom_input.clear();
+        self.composer_sticker_selected = None;
+        self.composer_mention_selected = 0;
+        self.dismissed_sticker_suggest_for.clear();
+        self.dismissed_mention_suggest_for.clear();
+        self.composer_focus_pending = false;
+    }
+
+    /// Identify work started by the current account's composer.
+    pub(super) fn composer_attachment_scope(&self) -> ComposerAttachmentScope {
+        ComposerAttachmentScope {
+            account_uin: self.user_uin.clone(),
+            generation: self.composer_attachment_generation,
+        }
+    }
+
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
+        self.reset_account_composer();
         self.reset_backup_ui();
         set_backup_media_scope("");
         self.image_viewer = None;
@@ -4356,6 +4437,41 @@ impl ZaloGuiApp {
             {
                 continue;
             }
+            let event = match event {
+                GuiEvent::AccountAttachmentSent {
+                    account_uin,
+                    thread_id,
+                    msg,
+                } if self.is_logged_in && account_uin == self.user_uin => {
+                    GuiEvent::AttachmentSent { thread_id, msg }
+                }
+                GuiEvent::AccountAttachmentSendFailed {
+                    account_uin,
+                    thread_id,
+                    text,
+                    error,
+                } if self.is_logged_in && account_uin == self.user_uin => GuiEvent::SendFailed {
+                    thread_id,
+                    text,
+                    error,
+                },
+                GuiEvent::AccountAttachmentSent { .. }
+                | GuiEvent::AccountAttachmentSendFailed { .. } => continue,
+                GuiEvent::ScheduledMessageSent {
+                    account_uin,
+                    client_message_id,
+                    thread_id,
+                    text,
+                    msg_id,
+                } if self.is_logged_in && account_uin == self.user_uin => GuiEvent::MessageSent {
+                    client_message_id,
+                    thread_id,
+                    text,
+                    msg_id,
+                },
+                GuiEvent::ScheduledMessageSent { .. } => continue,
+                event => event,
+            };
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
             let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
             if let GuiEvent::HistoryThreadsLoaded { account_uin, .. } = &event {
@@ -4434,6 +4550,9 @@ impl ZaloGuiApp {
                         format!("Đã quét bởi {name} — Vui lòng bấm 'Đăng nhập' trên điện thoại…");
                 }
                 GuiEvent::LoginSuccess { name, uin, avatar } => {
+                    if !self.is_logged_in || self.user_uin != uin {
+                        self.reset_account_composer();
+                    }
                     // Đổi acc: flush note pending của acc cũ TRƯỚC khi đổi identity,
                     // rồi clear cache workspace để acc mới không thấy/đè state cũ.
                     if self.user_uin != uin {
@@ -5062,6 +5181,7 @@ impl ZaloGuiApp {
                     avatar,
                     threads,
                 } => {
+                    self.reset_account_composer();
                     // Worker đã snapshot DB acc cũ trước khi switch — flush pending
                     // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
                     self.flush_group_note_pending();
@@ -5135,6 +5255,9 @@ impl ZaloGuiApp {
                         self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
                     }
                 }
+                GuiEvent::ScheduledMessageSent { .. }
+                | GuiEvent::AccountAttachmentSent { .. }
+                | GuiEvent::AccountAttachmentSendFailed { .. } => continue,
                 GuiEvent::MessageSent {
                     client_message_id,
                     thread_id,
@@ -5731,15 +5854,26 @@ impl ZaloGuiApp {
                     }
                 },
                 GuiEvent::ScreenshotCaptured {
+                    scope,
                     path,
                     width,
                     height,
                     image,
                 } => {
+                    if !self.is_logged_in
+                        || !scope.is_current(&self.user_uin, self.composer_attachment_generation)
+                    {
+                        continue;
+                    }
                     self.queue_decoded_image(ctx, path, width, height, image);
                     self.status_msg = format!("Đã chụp ảnh màn hình ({width}×{height} px)");
                 }
-                GuiEvent::AttachmentsPrepared(batch) => {
+                GuiEvent::AttachmentsPrepared { scope, batch } => {
+                    if !self.is_logged_in
+                        || !scope.is_current(&self.user_uin, self.composer_attachment_generation)
+                    {
+                        continue;
+                    }
                     self.queue_attachments(ctx, batch.items, batch.truncated);
                 }
                 GuiEvent::TypingEventsReceived(evs) => {
@@ -8579,6 +8713,7 @@ impl ZaloGuiApp {
     pub(crate) fn switch_to_saved_account(&mut self, target_uin: String) {
         // Pending notes belong to the current account's database; flush before the switch.
         self.flush_group_note_pending();
+        self.reset_account_composer();
         self.status_msg = "Đang chuyển tài khoản…".into();
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
@@ -8595,6 +8730,7 @@ impl ZaloGuiApp {
             return;
         }
         self.has_saved_credentials_cached = true;
+        self.reset_account_composer();
         // Remember the current account so "Thoát thêm tài khoản" can return to it. No
         // Logout is sent (#103): `RequestQr` signs the worker session out in memory only,
         // and the saved snapshot keeps the account listening in the background.
@@ -8731,7 +8867,10 @@ impl ZaloGuiApp {
         let files = attachments::read_clipboard_file_list();
         if !files.is_empty() {
             if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::PrepareAttachments { paths: files });
+                let _ = tx.send(WorkerCmd::PrepareAttachments {
+                    paths: files,
+                    scope: self.composer_attachment_scope(),
+                });
             }
             return true;
         }

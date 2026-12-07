@@ -8864,6 +8864,9 @@ impl ZaloGuiApp {
                                         (active_tid, WORKER_TX.get())
                                     {
                                         let _ = tx.send(WorkerCmd::SendAttachments {
+                                            scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                                &self.user_uin,
+                                            ),
                                             to_id: tid,
                                             is_group: is_grp,
                                             paths: dropped,
@@ -8873,7 +8876,10 @@ impl ZaloGuiApp {
                                         self.show_toast("Đang tải lên và gửi nhanh…");
                                     }
                                 } else if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::PrepareAttachments { paths: dropped });
+                                    let _ = tx.send(WorkerCmd::PrepareAttachments {
+                                        paths: dropped,
+                                        scope: self.composer_attachment_scope(),
+                                    });
                                 }
                             }
 
@@ -8885,7 +8891,9 @@ impl ZaloGuiApp {
                             });
                             if trigger_screenshot_hotkey {
                                 if let Some(tx) = WORKER_TX.get() {
-                                    let _ = tx.send(WorkerCmd::TriggerScreenshot);
+                                    let _ = tx.send(WorkerCmd::TriggerScreenshot {
+                                        scope: self.composer_attachment_scope(),
+                                    });
                                     self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                 }
                             }
@@ -8984,6 +8992,7 @@ impl ZaloGuiApp {
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::PickAttachments {
                                             mode: super::attachments::PickMode::Images,
+                                            scope: self.composer_attachment_scope(),
                                         });
                                     }
                                 }
@@ -9100,7 +9109,10 @@ impl ZaloGuiApp {
                                 );
                                 if let Some(mode) = pick_mode {
                                     if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::PickAttachments { mode });
+                                        let _ = tx.send(WorkerCmd::PickAttachments {
+                                            mode,
+                                            scope: self.composer_attachment_scope(),
+                                        });
                                     }
                                 }
 
@@ -9131,7 +9143,9 @@ impl ZaloGuiApp {
                                     .clicked()
                                 {
                                     if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::TriggerScreenshot);
+                                        let _ = tx.send(WorkerCmd::TriggerScreenshot {
+                                            scope: self.composer_attachment_scope(),
+                                        });
                                         self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                     }
                                 }
@@ -9597,6 +9611,9 @@ impl ZaloGuiApp {
                                         response.request_focus();
                                         if let Some(tx) = WORKER_TX.get() {
                                             let _ = tx.send(WorkerCmd::SendAttachments {
+                                                scope: crate::scheduler::ScheduledDispatchScope::capture_for_account(
+                                                    &self.user_uin,
+                                                ),
                                                 to_id: thread_id.clone(),
                                                 is_group,
                                                 paths,
@@ -9610,45 +9627,40 @@ impl ZaloGuiApp {
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
                                         response.request_focus();
-                                        // WaveA3: đang sửa → recall cũ + gửi mới.
-                                        // Hết hạn/khác text rỗng → hủy sửa, gửi như thường.
                                         let editing = self.editing_message.take();
                                         let quoted = self.replying_to.take();
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            if let Some(em) = editing {
-                                                if em.thread_id == thread_id && text != em.old_text && !text.is_empty() {
-                                                    let old_msg = self
-                                                        .threads
-                                                        .iter()
-                                                        .find(|t| t.id == em.thread_id)
-                                                        .and_then(|t| {
-                                                            t.messages.iter().find(|m| {
-                                                                m.id == em.msg_id
-                                                            })
-                                                        })
-                                                        .cloned()
-                                                        .unwrap_or(crate::chat::ChatMessage {
-                                                            id: em.msg_id.clone(),
-                                                            text: em.old_text.clone(),
-                                                            ts: em.msg_ts,
-                                                            is_outgoing: true,
-                                                            ..Default::default()
-                                                        });
-                                                    let _ = tx.send(WorkerCmd::EditMessageCommit {
-                                                        to_id: thread_id.clone(),
-                                                        is_group: em.is_group,
-                                                        old_msg,
-                                                        new_text: text,
-                                                    });
+                                        if let Some(em) = editing {
+                                            let old_msg = self
+                                                .threads
+                                                .iter()
+                                                .find(|t| t.id == em.thread_id)
+                                                .and_then(|t| {
+                                                    t.messages.iter().find(|m| m.id == em.msg_id)
+                                                })
+                                                .cloned()
+                                                .unwrap_or(crate::chat::ChatMessage {
+                                                    id: em.msg_id.clone(),
+                                                    text: em.old_text,
+                                                    ts: em.msg_ts,
+                                                    is_outgoing: true,
+                                                    ..Default::default()
+                                                });
+                                            self.input_message = em.draft;
+                                            self.replying_to = quoted;
+                                            if let Some(command) = edit_message_command(
+                                                &thread_id,
+                                                &em.thread_id,
+                                                em.is_group,
+                                                old_msg,
+                                                &text,
+                                            ) {
+                                                if let Some(tx) = WORKER_TX.get() {
+                                                    let _ = tx.send(command);
                                                     self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
-                                                } else if !text.is_empty() {
-                                                    let _ = tx.send(WorkerCmd::SendMessage {
-                                                        to_id: thread_id.clone(),
-                                                        text,
-                                                        is_group,
-                                                    });
                                                 }
-                                            } else if let Some(quoted) = quoted {
+                                            }
+                                        } else if let Some(tx) = WORKER_TX.get() {
+                                            if let Some(quoted) = quoted {
                                                 let _ = tx.send(WorkerCmd::SendQuote {
                                                     to_id: thread_id.clone(),
                                                     text,

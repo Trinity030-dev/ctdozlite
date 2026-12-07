@@ -6311,12 +6311,45 @@ pub fn filter_forward_candidates<'a>(threads: &'a [Thread], query: &str) -> Vec<
 /// For media messages (image/photo, file, web content/links) where `link_url` is present,
 /// this ensures the media URL is preserved and forwarded rather than the placeholder
 /// label string (e.g. `"[Hình ảnh]"` or `"[Photo]"` or `"[Tập tin]"`).
+/// Structured locations retain their place text and a coordinate link; live locations
+/// are forwarded as a static snapshot rather than starting a new live share.
 pub fn forward_content_for_message(msg: &ChatMessage) -> String {
     let raw_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
         stripped
     } else {
         &msg.text
     };
+
+    if msg.kind == crate::message_model::MessageKind::Location {
+        if let Some(location) = msg.resolved_location() {
+            let text = raw_text.trim();
+            let mut parts = Vec::new();
+            if !text.is_empty() && text != "[Vị trí]" {
+                parts.push(text.to_string());
+            }
+            for detail in [location.label.as_deref(), location.address.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .filter(|detail| !detail.is_empty())
+            {
+                if !parts.iter().any(|part| part.contains(detail)) {
+                    parts.push(detail.to_string());
+                }
+            }
+            let map_url = crate::location::google_maps_url(location.lat, location.lon);
+            let already_has_map_url = text.contains(&map_url)
+                || crate::location::extract_location_from_text(text).is_some_and(|parsed| {
+                    parsed.map_url.is_some()
+                        && (parsed.lat - location.lat).abs() <= 0.000_001
+                        && (parsed.lon - location.lon).abs() <= 0.000_001
+                });
+            if !already_has_map_url {
+                parts.push(map_url);
+            }
+            return parts.join("\n");
+        }
+    }
 
     if let Some(url) = msg.link_url.as_ref().filter(|u| !u.trim().is_empty()) {
         let trimmed = raw_text.trim();
@@ -6386,6 +6419,15 @@ pub async fn forward_message_with_client_id(
             )
             .await;
         }
+    }
+    if msg.kind == crate::message_model::MessageKind::Location && msg.resolved_location().is_some()
+    {
+        let text = forward_content_for_message(msg);
+        return if target_is_group {
+            send_group_message_with_client_id(s, target_id, &text, now).await
+        } else {
+            send_message_with_client_id(s, target_id, &text, now).await
+        };
     }
     // Clean text if message was previously marked as recalled
     let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {

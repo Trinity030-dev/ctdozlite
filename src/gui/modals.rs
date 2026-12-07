@@ -1,5 +1,44 @@
 use super::*;
 
+/// Resolve the recipient displayed and used by the schedule editor.
+/// A missing edited item never falls back to an unrelated selected thread.
+pub fn schedule_editor_target(
+    editing_id: Option<i64>,
+    items: &[crate::scheduler::ScheduledMessage],
+    selected: Option<&Thread>,
+) -> Option<(String, String, bool)> {
+    if let Some(id) = editing_id {
+        items.iter().find(|item| item.id == id).map(|item| {
+            (
+                item.thread_id.clone(),
+                item.thread_name.clone(),
+                item.is_group,
+            )
+        })
+    } else {
+        selected.map(|thread| (thread.id.clone(), thread.name.clone(), thread.is_group))
+    }
+}
+
+/// Apply one wheel zoom step over the map without replaying egui's smoothing tail.
+pub fn map_viewer_wheel_zoom(zoom: u8, input: &egui::InputState, stage: Rect) -> u8 {
+    if !input
+        .pointer
+        .hover_pos()
+        .is_some_and(|pos| stage.contains(pos))
+    {
+        return zoom;
+    }
+    let scroll_y = input.raw_scroll_delta.y;
+    if scroll_y > 0.1 {
+        zoom.saturating_add(1).clamp(3, 18)
+    } else if scroll_y < -0.1 {
+        zoom.saturating_sub(1).clamp(3, 18)
+    } else {
+        zoom
+    }
+}
+
 fn settings_btn_fill_secondary(pal: &ThemePalette) -> Color32 {
     if pal.is_dark {
         pal.bg_hover
@@ -6251,10 +6290,17 @@ impl ZaloGuiApp {
         }
 
         let mut open = true;
-        let cur_thread = self
-            .threads
-            .get(self.selected_thread_index)
-            .map(|t| (t.id.clone(), t.name.clone(), t.is_group));
+        let cur_thread = schedule_editor_target(
+            self.schedule_editing_id,
+            &self.scheduled_items,
+            self.threads.get(self.selected_thread_index),
+        );
+        if self.schedule_editing_id.is_some() && cur_thread.is_none() {
+            self.schedule_editing_id = None;
+            self.schedule_modal_open = false;
+            self.show_toast("Tin nhắn hẹn giờ không còn trong danh sách.");
+            return;
+        }
         let now_ts = crate::login::unix_now() as i64;
         let mut schedule_at: Option<i64> = None;
         let mut action_send_now: Option<crate::scheduler::ScheduledMessage> = None;
@@ -11113,24 +11159,11 @@ impl ZaloGuiApp {
         );
         let mut should_close = false;
 
-        let scroll_y = ctx.input(|i| {
-            if i.raw_scroll_delta.y.abs() > 0.1 {
-                i.raw_scroll_delta.y
-            } else {
-                i.smooth_scroll_delta.y
-            }
-        });
-        if scroll_y.abs() > 0.1 {
-            if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
-                if stage_area_rect.contains(ptr) {
-                    if scroll_y > 0.0 {
-                        viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
-                    } else {
-                        viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
-                    }
-                    viewer.drag_offset = Vec2::ZERO;
-                }
-            }
+        let wheel_zoom =
+            ctx.input(|input| map_viewer_wheel_zoom(viewer.zoom, input, stage_area_rect));
+        if wheel_zoom != viewer.zoom {
+            viewer.zoom = wheel_zoom;
+            viewer.drag_offset = Vec2::ZERO;
         }
 
         let raw_w = (stage_area_rect.width() - 48.0).clamp(320.0, 768.0).round() as u32;

@@ -528,23 +528,28 @@ pub enum WorkerCmd {
     /// Open a native picker and queue the chosen files in the composer.
     PickAttachments {
         mode: super::attachments::PickMode,
+        scope: super::attachments::ComposerAttachmentScope,
     },
     /// Decode previews for already-known paths (clipboard file list, drag-and-drop).
     PrepareAttachments {
         paths: Vec<std::path::PathBuf>,
+        scope: super::attachments::ComposerAttachmentScope,
     },
     /// Upload and send queued files one after another. Still photos are moved together to
     /// the first photo's position (see `attachments::album_send_order`) so they form one
     /// album; everything else keeps its order. `caption` goes on the first photo, or, when
     /// the queue has no photo, is sent as a text message after the files.
     SendAttachments {
+        scope: crate::scheduler::ScheduledDispatchScope,
         to_id: String,
         is_group: bool,
         paths: Vec<std::path::PathBuf>,
         caption: String,
         original_hd: bool,
     },
-    TriggerScreenshot,
+    TriggerScreenshot {
+        scope: super::attachments::ComposerAttachmentScope,
+    },
     SendVoice {
         to_id: String,
         is_group: bool,
@@ -2061,11 +2066,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         let mut recovered_dbs = std::collections::HashSet::<String>::new();
                         loop {
                             tick.tick().await;
-                            let cur_uin = crate::account_manager::active_uin();
-                            if cur_uin.is_empty() {
+                            let scope = crate::scheduler::ScheduledDispatchScope::capture();
+                            if scope.account_uin().is_empty() {
                                 continue;
                             }
-                            let db_path = crate::store::db_path_for_account(&cur_uin);
+                            let db_path = crate::store::db_path_for_account(scope.account_uin());
                             if recovered_dbs.insert(db_path.clone())
                                 && crate::scheduler::recover_stale_sending_messages(&db_path)
                                     .unwrap_or(0)
@@ -2084,19 +2089,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let s = s_sched.lock().await.clone();
-                            if s.login.is_none() || !session_matches_active(&s) {
-                                for item in due {
-                                    let _ = crate::scheduler::mark_scheduled_failed(
+                            for item in due {
+                                if !scope.matches_session(&s) {
+                                    if crate::scheduler::release_claimed_scheduled_message(
                                         &db_path,
                                         item.id,
-                                        "Chưa đăng nhập phiên Zalo",
-                                    );
+                                    )
+                                    .is_err()
+                                    {
+                                        let _ = gui_tx_sched.send(GuiEvent::StatusUpdate(
+                                            "⚠️ Không thể hoãn tin nhắn hẹn giờ sau khi chuyển tài khoản".into(),
+                                        ));
+                                    }
+                                    continue;
                                 }
-                                let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
-                                ctx_sched.request_repaint();
-                                continue;
-                            }
-                            for item in due {
                                 let client_id = crate::chat::next_client_message_id();
                                 let send_res = if item.is_group {
                                     crate::chat::send_group_message_with_client_id(&s, &item.thread_id, &item.text, client_id)
@@ -2118,7 +2124,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 &db_path,
                                                 item.id,
                                             );
-                                            let _ = gui_tx_sched.send(GuiEvent::MessageSent {
+                                            let _ = gui_tx_sched.send(GuiEvent::ScheduledMessageSent {
+                                                account_uin: scope.account_uin().to_string(),
                                                 client_message_id: client_id.to_string(),
                                                 thread_id: item.thread_id.clone(),
                                                 text: item.text.clone(),
@@ -5409,7 +5416,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 cate_id: msg.sticker_cate_id.unwrap_or(0),
                                                 sticker_type: msg.sticker_type.unwrap_or(7),
                                             });
-                                        } else if msg.link_url.is_some() {
+                                        } else if msg.link_url.is_some()
+                                            && msg.kind != crate::message_model::MessageKind::Location
+                                        {
                                             let clean_text = if let Some(stripped) = msg.text.strip_prefix("[Đã thu hồi] ") {
                                                 stripped
                                             } else {
@@ -5442,7 +5451,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             let _ = gui_tx_clone.send(GuiEvent::MessageSent {
                                                 client_message_id: client_id.to_string(),
                                                 thread_id: target_id.clone(),
-                                                text: clean_text.to_string(),
+                                                text: if msg.kind == crate::message_model::MessageKind::Location {
+                                                    crate::chat::forward_content_for_message(&msg)
+                                                } else {
+                                                    clean_text.to_string()
+                                                },
                                                 msg_id,
                                             });
                                         }
@@ -6472,7 +6485,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::PickAttachments { mode } => {
+                        WorkerCmd::PickAttachments { mode, scope } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
@@ -6480,20 +6493,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     return;
                                 };
                                 let batch = super::attachments::prepare_batch(paths);
-                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared(batch));
+                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared { scope, batch });
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::PrepareAttachments { paths } => {
+                        WorkerCmd::PrepareAttachments { paths, scope } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
                                 let batch = super::attachments::prepare_batch(paths);
-                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared(batch));
+                                let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared { scope, batch });
                                 ctx_clone.request_repaint();
                             });
                         }
                         WorkerCmd::SendAttachments {
+                            scope,
                             to_id,
                             is_group,
                             paths,
@@ -6504,6 +6518,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                if !scope.matches_session(&s) {
+                                    return;
+                                }
+                                let account_uin = scope.account_uin().to_string();
                                 let paths = super::attachments::album_send_order(paths);
                                 let total = paths.len();
                                 // Two or more still photos go out as one album; GIFs, videos
@@ -6523,6 +6542,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 // Sequential on purpose: concurrent uploads reorder the
                                 // resulting messages in the conversation.
                                 for (idx, path) in paths.into_iter().enumerate() {
+                                    if !scope.matches_session(&s) {
+                                        return;
+                                    }
                                     let fname = path
                                         .file_name()
                                         .and_then(|n| n.to_str())
@@ -6540,7 +6562,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
 
                                     let item_caption =
                                         if Some(idx) == caption_idx { caption.as_str() } else { "" };
-                                    let s = session_clone.lock().await.clone();
                                     let layout = album_slots[idx].map(|(slot, of)| {
                                         crate::chat::MediaGroupLayout::new(album_id.clone(), slot, of)
                                     });
@@ -6556,7 +6577,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .await
                                     {
                                         Ok((_resp, cm)) => {
-                                            let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
+                                            let _ = gui_tx_clone.send(GuiEvent::AccountAttachmentSent {
+                                                account_uin: account_uin.clone(),
                                                 thread_id: to_id.clone(),
                                                 msg: cm,
                                             });
@@ -6564,7 +6586,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_attachment", &err_s);
-                                            let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            let _ = gui_tx_clone.send(GuiEvent::AccountAttachmentSendFailed {
+                                                account_uin: account_uin.clone(),
                                                 thread_id: to_id.clone(),
                                                 text: item_caption.to_string(),
                                                 error: format!("Lỗi gửi '{fname}': {err_s}"),
@@ -6574,7 +6597,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ctx_clone.request_repaint();
                                 }
                                 if caption_idx.is_none() && !caption.trim().is_empty() {
-                                    let s = session_clone.lock().await.clone();
+                                    if !scope.matches_session(&s) {
+                                        return;
+                                    }
                                     let client_id = crate::chat::next_client_message_id();
                                     let res = if is_group {
                                         crate::chat::send_group_message_with_client_id(
@@ -6589,7 +6614,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     };
                                     match res {
                                         Ok(resp) => {
-                                            let _ = gui_tx_clone.send(GuiEvent::MessageSent {
+                                            let _ = gui_tx_clone.send(GuiEvent::ScheduledMessageSent {
+                                                account_uin,
                                                 client_message_id: client_id.to_string(),
                                                 thread_id: to_id,
                                                 text: caption,
@@ -6599,7 +6625,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_caption", &err_s);
-                                            let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            let _ = gui_tx_clone.send(GuiEvent::AccountAttachmentSendFailed {
+                                                account_uin,
                                                 thread_id: to_id,
                                                 text: caption,
                                                 error: err_s,
@@ -6610,11 +6637,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
-                        WorkerCmd::TriggerScreenshot => {
+                        WorkerCmd::TriggerScreenshot { scope } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
-                                capture_screen_interactive(gui_tx_clone, ctx_clone);
+                                capture_screen_interactive(gui_tx_clone, ctx_clone, scope);
                             });
                         }
                         WorkerCmd::SendVoice {
@@ -7874,6 +7901,7 @@ async fn download_attachment_with_original_name(
     account_uin: &str,
 ) -> Result<(String, String), String> {
     let clean_name = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, url);
+    let target_dir = crate::storage_manager::attachment_download_dir(download_dir, account_uin)?;
     let mut resp = client
         .get(url)
         .send()
@@ -7882,10 +7910,6 @@ async fn download_attachment_with_original_name(
     if !resp.status().is_success() {
         return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
     }
-
-    let _ = download_dir;
-    let category = crate::storage_manager::MediaCategory::from_filename(&clean_name);
-    let target_dir = crate::storage_manager::ensure_media_category_dir(account_uin, category);
 
     let (final_name, dest_path) =
         stream_response_to_unique_file(&mut resp, target_dir, clean_name).await?;
@@ -8133,10 +8157,14 @@ fn extract_first_video_frame(bytes: &[u8]) -> Option<image::RgbaImage> {
     image::load_from_memory(&png_bytes).ok().map(|d| d.to_rgba8())
 }
 
-
-pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::Context) {
+pub(crate) fn capture_screen_interactive(
+    gui_tx: crate::gui::GuiTx,
+    ctx: egui::Context,
+    scope: super::attachments::ComposerAttachmentScope,
+) {
     #[cfg(target_os = "windows")]
     {
+        let _ = scope;
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", "Start-Process ms-screenclip:"])
@@ -8194,6 +8222,7 @@ pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::C
                                 {
                                     let _ = std::fs::remove_file(&temp_path);
                                     let _ = gui_tx.send(crate::gui::GuiEvent::ScreenshotCaptured {
+                                        scope,
                                         path: final_path,
                                         width: w,
                                         height: h,

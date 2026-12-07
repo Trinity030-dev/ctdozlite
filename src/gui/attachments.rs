@@ -8,6 +8,20 @@ use eframe::egui;
 /// Upper bound on queued attachments, matching the official Zalo PC composer limit.
 pub const MAX_PENDING_ATTACHMENTS: usize = 50;
 
+/// Account and composer lifetime that own an asynchronous attachment preparation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerAttachmentScope {
+    pub account_uin: String,
+    pub generation: u64,
+}
+
+impl ComposerAttachmentScope {
+    /// Accept results only while the originating account and composer lifetime are current.
+    pub fn is_current(&self, account_uin: &str, generation: u64) -> bool {
+        !account_uin.is_empty() && self.account_uin == account_uin && self.generation == generation
+    }
+}
+
 /// Longest edge (px) of the decoded preview kept for each queued image.
 const THUMB_EDGE: u32 = 128;
 
