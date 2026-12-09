@@ -15,10 +15,11 @@ pub const DEFAULT_DB_PATH: &str = "zalo_history.db";
 pub const MAX_DEFERRED_RELEASE_ATTEMPTS_PER_PASS: usize = 8;
 
 /// The account generation that owns a submitted send or claimed scheduled-message batch.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ScheduledDispatchScope {
     uin: String,
     epoch: u64,
+    data_wipe_epoch: u64,
 }
 
 impl ScheduledDispatchScope {
@@ -26,7 +27,8 @@ impl ScheduledDispatchScope {
     pub fn capture() -> Self {
         let epoch = crate::account_manager::account_epoch();
         let uin = crate::account_manager::active_uin();
-        Self { uin, epoch }
+        let data_wipe_epoch = crate::account_manager::local_data_wipe_epoch(&uin);
+        Self { uin, epoch, data_wipe_epoch }
     }
 
     /// Bind a queued send to the submitting account before the worker can be delayed.
@@ -34,6 +36,7 @@ impl ScheduledDispatchScope {
         Self {
             uin: account_uin.to_string(),
             epoch: crate::account_manager::account_epoch(),
+            data_wipe_epoch: crate::account_manager::local_data_wipe_epoch(account_uin),
         }
     }
 
@@ -42,15 +45,39 @@ impl ScheduledDispatchScope {
         &self.uin
     }
 
+    /// Whether this account activation still owns delayed work.
+    ///
+    /// # Invariants
+    /// Both the account identity and its activation epoch must still match. Returning
+    /// to the same account after an intervening switch does not revive old work.
+    pub fn is_current(&self) -> bool {
+        !self.uin.is_empty()
+            && crate::account_manager::active_uin() == self.uin
+            && crate::account_manager::account_epoch() == self.epoch
+    }
+
+    /// Whether this activation still owns account data that has not been wiped.
+    pub fn is_current_data(&self) -> bool {
+        self.is_current()
+            && (self.data_wipe_epoch & 1) == 0
+            && crate::account_manager::local_data_wipe_epoch(&self.uin) == self.data_wipe_epoch
+    }
+
+    /// Whether this activation still owns the account displayed by the GUI.
+    ///
+    /// # Invariants
+    /// The supplied account and the active account must match the captured activation.
+    pub fn matches_account(&self, account_uin: &str) -> bool {
+        self.uin == account_uin && self.is_current()
+    }
+
     /// Reject a replacement session and any switch away from this batch's generation.
     pub fn matches_session(&self, session: &crate::session::Session) -> bool {
-        !self.uin.is_empty()
+        self.is_current_data()
             && session
                 .login
                 .as_ref()
                 .is_some_and(|login| login.uin == self.uin)
-            && crate::account_manager::active_uin() == self.uin
-            && crate::account_manager::account_epoch() == self.epoch
     }
 }
 

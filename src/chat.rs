@@ -1703,7 +1703,20 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
 }
 
 /// Merge a local send acknowledgement without replacing an existing server clock.
-pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) {
+pub(crate) fn merge_sent_message(thread: &mut Thread, message: ChatMessage) {
+    merge_sent_message_with_read_inference(thread, message, true);
+}
+
+/// Merge a sent message loaded from history without inferring delivery from live unread state.
+pub(crate) fn merge_hydrated_sent_message(thread: &mut Thread, message: ChatMessage) {
+    merge_sent_message_with_read_inference(thread, message, false);
+}
+
+fn merge_sent_message_with_read_inference(
+    thread: &mut Thread,
+    mut message: ChatMessage,
+    infer_read_state: bool,
+) {
     if message.is_outgoing
         && matches!(
             message.delivery,
@@ -1726,13 +1739,14 @@ pub(crate) fn merge_sent_message(thread: &mut Thread, mut message: ChatMessage) 
         message.ts = 0;
         message.time.clear();
     }
-    merge_thread_into(
+    merge_thread_into_with_read_inference(
         thread,
         Thread {
             messages: vec![message],
             ..Default::default()
         },
         false,
+        infer_read_state,
     );
 }
 
@@ -1766,6 +1780,15 @@ pub fn merge_thread_into(
     target: &mut Thread,
     incoming: Thread,
     incoming_id_is_authoritative: bool,
+) {
+    merge_thread_into_with_read_inference(target, incoming, incoming_id_is_authoritative, true);
+}
+
+fn merge_thread_into_with_read_inference(
+    target: &mut Thread,
+    incoming: Thread,
+    incoming_id_is_authoritative: bool,
+    infer_read_state: bool,
 ) {
     let same_thread = !target.id.is_empty() && target.id == incoming.id;
     if incoming.presentation.posting_restricted.is_some() {
@@ -1814,6 +1837,13 @@ pub fn merge_thread_into(
             let existing_msg = &mut target.messages[idx];
             identities.remove(existing_msg, idx);
             existing_msg.merge_reaction_metadata(&msg);
+            if existing_msg.delivery == crate::message_model::DeliveryState::Failed
+                && msg.is_outgoing
+                && server_message_id(&msg).is_some()
+            {
+                // A matching server-assigned ID is direct evidence that this send was accepted.
+                existing_msg.delivery = crate::message_model::DeliveryState::ServerAccepted;
+            }
             merge_delivery_state(&mut existing_msg.delivery, msg.delivery);
             merge_reply_metadata(existing_msg, &msg);
             if msg.is_restored() && !existing_msg.is_restored() {
@@ -1893,9 +1923,13 @@ pub fn merge_thread_into(
             latest_incoming_ts = m.ts;
         }
     }
-    if latest_incoming_ts > 0 {
+    if infer_read_state && latest_incoming_ts > 0 {
         for m in target.messages.iter_mut() {
-            if m.is_outgoing && m.ts > 0 && m.ts <= latest_incoming_ts {
+            if m.is_outgoing
+                && m.delivery != crate::message_model::DeliveryState::Failed
+                && m.ts > 0
+                && m.ts <= latest_incoming_ts
+            {
                 m.delivery = crate::message_model::DeliveryState::Read;
             }
         }

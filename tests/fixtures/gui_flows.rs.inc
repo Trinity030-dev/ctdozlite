@@ -1,9 +1,3 @@
-/// The copied constructor needs no native window for event-loop tests.
-#[cfg(test)]
-pub struct OfflineCreationContext {
-    egui_ctx: egui::Context,
-}
-
 #[cfg(test)]
 mod gui_flow_regressions {
     use super::*;
@@ -37,22 +31,20 @@ mod gui_flow_regressions {
             Mutex::new(rx)
         });
         let ctx = egui::Context::default();
-        let cc = OfflineCreationContext {
-            egui_ctx: ctx.clone(),
-        };
         let mut session = Session::new(false, false, false).expect("synthetic session");
         session.login = Some(crate::session::LoginInfo {
             uin: uin.into(),
             display_name: "Synthetic offline account".into(),
             ..Default::default()
         });
-        let mut app = ZaloGuiApp::new(
-            &cc,
+        let mut app = ZaloGuiApp::new_for_test(
+            ctx.clone(),
             session,
             false,
             vec![thread("thread-a"), thread("thread-b")],
         );
         app.selected_thread_index = 0;
+        app.load_draft_for("thread-a");
         app.settings.enable_notifications = false;
         app.settings.animations_enabled = false;
         app.app_locked = false;
@@ -144,7 +136,14 @@ mod gui_flow_regressions {
         assert_eq!(app.input_message, "Current unrelated composer");
     }
 
+    fn failed_text_history(account_uin: &str) -> FailedTextHistory {
+        let db = crate::store::db_path_for_account(account_uin);
+        crate::store::MessageStore::open(&db).expect("create failed-send history file");
+        FailedTextHistory::capture_at(account_uin, db, std::sync::Arc::new(Mutex::new(())))
+    }
+
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn forwarded_completion_preserves_target_draft_memory_reply_and_sqlite() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91001");
@@ -169,6 +168,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn switching_accounts_clears_forwarded_private_content_targets_and_note() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91047");
@@ -212,6 +212,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn pending_account_switch_disables_real_forward_submit_and_retains_private_intent() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91049");
@@ -258,6 +259,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn text_and_forward_submission_keep_gui_account_ownership_before_switch_event_arrives() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91050");
@@ -340,6 +342,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn scheduled_completion_preserves_target_draft_memory_reply_and_sqlite() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91002");
@@ -360,6 +363,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn late_other_account_completion_does_not_modify_current_account_or_draft() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91003");
@@ -383,6 +387,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn late_ordinary_completion_preserves_newer_saved_draft_and_reply() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91015");
@@ -407,6 +412,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn late_quote_completion_preserves_newer_saved_draft_and_reply() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91016");
@@ -430,6 +436,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn failed_send_restores_only_original_recipient_draft_after_navigation() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (uin, current_text) in [
@@ -443,12 +450,14 @@ mod gui_flow_regressions {
             app.input_message = current_text.into();
             let current_reply = app.threads[1].messages[0].clone();
             app.replying_to = Some(current_reply.clone());
+            let history = failed_text_history(&app.user_uin);
             event(
                 &mut app,
                 &ctx,
                 GuiEvent::SendFailed {
                     thread_id: "thread-a".into(),
                     text: "Failed text for original recipient".into(),
+                    history: Some(history),
                     error: "Synthetic send failure".into(),
                 },
             );
@@ -472,10 +481,18 @@ mod gui_flow_regressions {
                 .build()
                 .unwrap();
             for command in drain_commands() {
-                if let WorkerCmd::SaveDraft { account_uin, draft } = command {
-                    runtime
+                match command {
+                    WorkerCmd::SaveDraft { account_uin, draft } => runtime
                         .block_on(worker::persist_account_draft(account_uin, draft))
-                        .unwrap();
+                        .unwrap(),
+                    WorkerCmd::SaveFailedTextDraft { history, draft } => {
+                        runtime
+                            .block_on(super::account_send::persist_failed_text_draft(
+                                history, draft,
+                            ))
+                            .expect("persist history-guarded recovered draft");
+                    }
+                    _ => {}
                 }
             }
             let db = crate::store::db_path_for_account(uin);
@@ -490,6 +507,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn late_failed_send_preserves_newer_original_recipient_draft_and_reply() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91042");
@@ -498,12 +516,14 @@ mod gui_flow_regressions {
         app.input_message = "Newer original-recipient draft".into();
         app.replying_to = Some(app.threads[0].messages[0].clone());
         app.switch_thread_with_draft(1);
+        let history = failed_text_history(&app.user_uin);
         event(
             &mut app,
             &ctx,
             GuiEvent::SendFailed {
                 thread_id: "thread-a".into(),
                 text: "Older failed text".into(),
+                history: Some(history),
                 error: "Synthetic late failure".into(),
             },
         );
@@ -526,12 +546,14 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn late_text_failure_merges_original_failed_bubble_before_safe_draft_recovery() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91043");
         app.switch_thread_with_draft(1);
         drain_commands();
         let failed = failed_text_message(44001, "Failed owned text".into(), None);
+        let history = failed_text_history(&app.user_uin);
         event(
             &mut app,
             &ctx,
@@ -540,7 +562,7 @@ mod gui_flow_regressions {
                 result: AccountSendResult::TextFailed {
                     thread_id: "thread-a".into(),
                     is_group: false,
-                    history: None,
+                    history: Some(history),
                     msg: failed,
                     error: "Synthetic request failure".into(),
                 },
@@ -568,12 +590,13 @@ mod gui_flow_regressions {
             Some("Failed owned text")
         );
         assert!(drain_commands().iter().any(|command| matches!(command,
-            WorkerCmd::SaveDraft { account_uin, draft }
-            if account_uin == "91043" && draft.thread_id == "thread-a" && draft.text == "Failed owned text"
+            WorkerCmd::SaveFailedTextDraft { draft, .. }
+            if draft.thread_id == "thread-a" && draft.text == "Failed owned text"
         )));
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn late_text_failure_preserves_single_delivered_server_echo_without_restoring_draft() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91044");
@@ -630,6 +653,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn other_account_text_failure_never_inserts_bubble_or_draft_into_current_account() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91045");
@@ -680,6 +704,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn failed_schedule_refresh_preserves_unsaved_editor_and_chat_draft() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91005");
@@ -707,6 +732,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn confirmed_schedule_deletion_closes_editor_and_preserves_chat_draft() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91006");
@@ -726,6 +752,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn failed_switch_preserves_edit_attachments_and_rejects_old_preparation() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91007");
@@ -845,6 +872,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn successful_account_round_trip_restores_latest_unsent_text_and_reply() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91011");
@@ -878,6 +906,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn successful_switch_preserves_suspended_composer_instead_of_active_message_edit() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91013");
@@ -924,6 +953,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn interrupted_other_account_batch_never_populates_current_composer_with_same_thread_id() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91017");
@@ -951,6 +981,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn interrupted_batch_can_be_explicitly_restored_only_in_original_account_and_recipient() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91019");
@@ -972,7 +1003,7 @@ mod gui_flow_regressions {
             "another recipient cannot receive recovery"
         );
         assert_eq!(app.interrupted_attachment_sends.len(), 1);
-        app.selected_thread_index = 1;
+        app.switch_thread_with_draft(1);
         assert!(app.restore_interrupted_attachments(0));
         assert_eq!(app.input_message, "Original unstarted caption");
         assert_eq!(
@@ -985,12 +1016,18 @@ mod gui_flow_regressions {
         assert!(!app.send_hd_original);
         assert!(app.interrupted_attachment_sends.is_empty());
         assert!(
-            drain_commands().is_empty(),
+            !drain_commands().iter().any(|command| matches!(
+                command,
+                WorkerCmd::SendAttachments { .. }
+                    | WorkerCmd::SendMessage { .. }
+                    | WorkerCmd::SendQuote { .. }
+            )),
             "explicit restore only fills original composer"
         );
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn interrupted_batch_recovery_preserves_newer_active_draft() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91021");
@@ -1012,6 +1049,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn full_recovery_capacity_rejects_new_attachment_send_before_consuming_composer() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91026");
@@ -1050,6 +1088,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn composer_submission_consumes_only_the_submitted_draft_through_ordered_worker_commands() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, _ctx) = setup("91022");
@@ -1079,6 +1118,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn failed_add_account_preparation_retains_current_text_and_reply() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91023");
@@ -1124,6 +1164,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn stale_add_account_preparation_cannot_clear_current_composer() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91024");
@@ -1150,6 +1191,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn pending_switch_renders_recorder_and_cancel_click_stops_capture_without_sending() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91009");
@@ -1200,6 +1242,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn explicit_signout_frees_recovery_capacity_and_rejects_late_batches_after_account_return() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (uin, other, forgot) in [("91031", "91032", false), ("91033", "91034", true)] {
@@ -1278,6 +1321,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn deleting_account_recovery_revokes_its_late_events_and_preserves_other_account_recovery() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91035");
@@ -1316,9 +1360,11 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn missing_recipient_recovery_can_be_discarded_by_real_gui_without_touching_other_accounts() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91037");
+        app.user_name.clear();
         let missing_a = interrupted_request("91037", "missing-recipient-a");
         let missing_b = interrupted_request("91038", "missing-recipient-b");
         event(
@@ -1334,10 +1380,26 @@ mod gui_flow_regressions {
         app.threads.clear();
         drain_commands();
         let output = render(&mut app, &ctx, Vec::new());
+        assert!(output
+            .shapes
+            .iter()
+            .any(|shape| find_text(&shape.shape, "Tài khoản hiện tại").is_some()));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|shape| find_text(&shape.shape, "Tài khoản khác").is_some()));
+        assert!(output
+            .shapes
+            .iter()
+            .all(|shape| find_text(&shape.shape, "91037").is_none()));
+        assert!(output
+            .shapes
+            .iter()
+            .all(|shape| find_text(&shape.shape, "91038").is_none()));
         let pos = output
             .shapes
             .iter()
-            .find_map(|shape| find_text(&shape.shape, "Bỏ phần chưa gửi không còn hội thoại"))
+            .find_map(|shape| find_text(&shape.shape, "Bỏ các lô chưa gửi"))
             .expect(
                 "a missing recipient must not strand a retained batch without a discard control",
             );
@@ -1375,6 +1437,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn same_account_reauthentication_preserves_composer_and_editor_but_stops_expired_microphone() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (uin, editing) in [("91027", false), ("91028", true)] {
@@ -1497,6 +1560,7 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn different_account_login_clears_previous_composer_attachments_and_editors() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, ctx) = setup("91029");
@@ -1538,6 +1602,42 @@ mod gui_flow_regressions {
     }
 
     #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
+    fn new_account_login_saves_its_first_draft_when_switching_away() {
+        let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut app, ctx) = setup("91031");
+        assert_eq!(app.composer_draft_loaded_for.as_deref(), Some("thread-a"));
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::LoginSuccess {
+                name: "New account B".into(),
+                uin: "91032".into(),
+                avatar: None,
+            },
+        );
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::ThreadsUpdated(vec![thread("first-thread-b")]),
+        );
+        assert_eq!(app.threads[app.selected_thread_index].id, "first-thread-b");
+        app.input_message = "First B draft".into();
+        drain_commands();
+
+        app.switch_to_saved_account("91031".into());
+
+        assert!(drain_commands().iter().any(|command| matches!(
+            command,
+            WorkerCmd::SwitchAccount { outgoing_draft: Some((uin, draft)), .. }
+                if uin == "91032"
+                    && draft.thread_id == "first-thread-b"
+                    && draft.text == "First B draft"
+        )));
+    }
+
+    #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn zz_closed_command_channel_retains_text_reply_active_edit_and_attachments() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, _ctx) = setup("91025");

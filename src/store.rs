@@ -1765,11 +1765,101 @@ impl MessageStore {
             return Ok(());
         }
         if !msg_id.trim().is_empty() {
+            use rusqlite::OptionalExtension;
+
             // A pending action can name the original ID while SQLite stores its restored alias.
-            self.conn.execute(
+            // Remove a failed local bubble with the same client ID only when the server echo is
+            // unambiguous within this conversation.
+            let restored_id = restored_message_id(thread_id, msg_id);
+            let tx = self
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let target: Option<(String, bool, String)> = tx
+                .query_row(
+                    "SELECT msg_id, is_outgoing, raw_json FROM messages
+                     WHERE thread_id = ?1 AND msg_id IN (?2, ?3)
+                     ORDER BY CASE WHEN msg_id = ?2 THEN 0 ELSE 1 END LIMIT 1",
+                    params![thread_id, msg_id, restored_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+
+            let failed_alias = if !msg_id.starts_with("out_") {
+                if let Some((target_id, true, raw_json)) = target {
+                    let target_json = serde_json::from_str::<serde_json::Value>(&raw_json).ok();
+                    let client_id = target_json
+                        .as_ref()
+                        .and_then(|value| value.get("client_message_id"))
+                        .and_then(serde_json::Value::as_str);
+                    if let Some(client_id) = client_id.filter(|id| !id.is_empty()) {
+                        let mut failed_aliases = Vec::new();
+                        let mut server_ids = Vec::new();
+                        {
+                            let mut stmt = tx.prepare(
+                                "SELECT msg_id, raw_json FROM messages
+                                 WHERE thread_id = ?1 AND is_outgoing = 1",
+                            )?;
+                            let rows = stmt.query_map(params![thread_id], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                            })?;
+                            for row in rows {
+                                let (candidate_id, candidate_json) = row?;
+                                let Ok(candidate) =
+                                    serde_json::from_str::<serde_json::Value>(&candidate_json)
+                                else {
+                                    continue;
+                                };
+                                let candidate_client_id = candidate
+                                    .get("client_message_id")
+                                    .and_then(serde_json::Value::as_str);
+                                if candidate_client_id != Some(client_id) {
+                                    continue;
+                                }
+                                if !candidate_id.starts_with("out_") {
+                                    server_ids.push(candidate_id);
+                                    continue;
+                                }
+                                let failed =
+                                    candidate.get("local_delivery").and_then(|value| {
+                                        serde_json::from_value::<
+                                            crate::message_model::DeliveryState,
+                                        >(value.clone())
+                                        .ok()
+                                    }) == Some(crate::message_model::DeliveryState::Failed);
+                                if failed {
+                                    failed_aliases.push(candidate_id);
+                                }
+                            }
+                        }
+                        if failed_aliases.len() == 1
+                            && server_ids.len() == 1
+                            && server_ids[0] == target_id
+                        {
+                            failed_aliases.pop()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            tx.execute(
                 "DELETE FROM messages WHERE thread_id = ?1 AND msg_id IN (?2, ?3)",
-                params![thread_id, msg_id, restored_message_id(thread_id, msg_id)],
+                params![thread_id, msg_id, restored_id],
             )?;
+            if let Some(alias) = failed_alias {
+                tx.execute(
+                    "DELETE FROM messages WHERE thread_id = ?1 AND msg_id = ?2",
+                    params![thread_id, alias],
+                )?;
+            }
+            tx.commit()?;
         } else if ts > 0 {
             self.conn.execute(
                 "DELETE FROM messages WHERE thread_id = ?1 AND ts = ?2",
@@ -2729,7 +2819,7 @@ impl MessageStore {
                     // Local failures and their server echoes share the client identity even
                     // when their receipt timestamps or storage IDs differ.
                     let before = t.messages.len();
-                    crate::chat::merge_sent_message(t, cm);
+                    crate::chat::merge_hydrated_sent_message(t, cm);
                     loaded_count += t.messages.len().saturating_sub(before);
                     continue;
                 }

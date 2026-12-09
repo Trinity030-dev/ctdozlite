@@ -80,6 +80,14 @@ impl FailedTextHistory {
             lifetime: super::AttachmentSendLifetime::capture(account_uin),
         }
     }
+
+    /// Whether a delayed failure may still restore data to the original history file.
+    pub fn is_current(&self) -> bool {
+        self.lifetime.is_current()
+            && self.identity.as_ref().is_some_and(|identity| {
+                HistoryFileIdentity::at(&self.db_path).as_ref().ok() == Some(identity)
+            })
+    }
 }
 
 /// Terminal outcomes from quote, sticker, and replacement-message requests.
@@ -175,16 +183,19 @@ impl From<AccountSendResult> for GuiEvent {
             } => Self::SendFailed {
                 thread_id,
                 text,
+                history: None,
                 error,
             },
             AccountSendResult::TextFailed {
                 thread_id,
                 msg,
+                history,
                 error,
                 ..
             } => Self::TextSendFailed {
                 thread_id,
                 msg,
+                history,
                 error,
             },
             AccountSendResult::StatusUpdate(message) => Self::StatusUpdate(message),
@@ -288,12 +299,16 @@ pub async fn retain_failed_text_with_history(
 ) -> anyhow::Result<bool> {
     tokio::task::spawn_blocking(move || {
         let _guard = history.as_ref().map(|history| history.gate.lock().unwrap_or_else(|e| e.into_inner()));
-        let still_owned = || history.as_ref().is_none_or(|history| {
-            history.db_path == db_path
-                && history.lifetime.is_current()
-                && history.identity.as_ref().is_none_or(|identity|
-                    HistoryFileIdentity::at(&db_path).as_ref().ok() == Some(identity))
-        });
+        let still_owned = || match history.as_ref() {
+            None => true,
+            Some(history) => {
+                history.db_path == db_path
+                    && history.lifetime.is_current()
+                    && history.identity.as_ref().is_some_and(|identity| {
+                        HistoryFileIdentity::at(&db_path).as_ref().ok() == Some(identity)
+                    })
+            }
+        };
         if !still_owned() { return Ok(false); }
         let mut store = crate::store::MessageStore::open_existing(&db_path)?;
         // Check the opened path again: deletion may occur between metadata and SQLite open.
@@ -317,6 +332,40 @@ pub async fn retain_failed_text_with_history(
     .await?
 }
 
+/// Save a recovered failure as a draft only in the same history lifetime that produced it.
+/// The check runs again while holding the wipe gate, immediately before opening SQLite.
+pub async fn persist_failed_text_draft(
+    history: FailedTextHistory,
+    draft: crate::store::DraftEntry,
+) -> anyhow::Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        let _guard = history.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let identity = history
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("original history file is unavailable"))?;
+        let still_owned = || {
+            history.lifetime.is_current()
+                && HistoryFileIdentity::at(&history.db_path).as_ref().ok() == Some(identity)
+        };
+        if !still_owned() {
+            return Ok(false);
+        }
+        let mut store = crate::store::MessageStore::open_existing(&history.db_path)?;
+        if !still_owned() {
+            return Ok(false);
+        }
+        store.set_draft(
+            &draft.thread_id,
+            &draft.text,
+            &draft.reply_ref,
+            draft.updated_at,
+        )?;
+        Ok(true)
+    })
+    .await?
+}
+
 pub(super) async fn finish_account_send(
     account_uin: String,
     mut result: AccountSendResult,
@@ -329,7 +378,7 @@ pub(super) async fn finish_account_send(
         error,
     } = &mut result
     {
-        let Some(history) = history.take() else {
+        let Some(history) = history.as_ref() else {
             // Offline dispatch callers can inspect typed outcomes without accessing disk.
             return GuiEvent::AccountSendFinished {
                 account_uin,
@@ -344,7 +393,7 @@ pub(super) async fn finish_account_send(
                 thread_id.clone(),
                 *is_group,
                 msg.clone(),
-                Some(history),
+                Some(history.clone()),
             )
             .await
         } else {

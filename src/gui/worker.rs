@@ -829,6 +829,11 @@ pub enum WorkerCmd {
         account_uin: String,
         draft: crate::store::DraftEntry,
     },
+    /// Persist recovered failed-send text only while its original history identity remains valid.
+    SaveFailedTextDraft {
+        history: FailedTextHistory,
+        draft: crate::store::DraftEntry,
+    },
     /// Make the departing draft and session recoverable before opening QR login.
     PrepareAddAccount {
         account_uin: String,
@@ -2443,7 +2448,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         loop {
                             tick.tick().await;
-                            let login_uin = crate::account_manager::active_uin();
+                            let scope = crate::scheduler::ScheduledDispatchScope::capture();
+                            let login_uin = scope.account_uin().to_string();
                             if login_uin.is_empty() {
                                 continue;
                             }
@@ -2455,67 +2461,86 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 Vec<crate::thread_script::ThreadScript>,
                             )> = tokio::task::spawn_blocking({
                                 let login_uin = login_uin.clone();
+                                let query_scope = scope.clone();
                                 move || {
-                                    let mut out = Vec::new();
-                                    // DB của acc đang dùng (per-acc path).
-                                    let db = crate::store::db_path_for_account(&login_uin);
-                                    {
-                                        let store = match crate::store::MessageStore::open(&db) {
-                                            Ok(s) => s,
-                                            Err(_) => return out,
-                                        };
-                                        let enabled = store.all_enabled_scripts();
-                                        if enabled.is_empty() {
-                                            return out;
-                                        }
-                                        // RAM snapshot threads từ cache disk (không block UI).
-                                        let threads = crate::chat::load_threads_cache_for(&login_uin);
-                                        // Gom theo thread: chỉ script interval + tới hạn.
-                                        let mut by_thread: std::collections::HashMap<
-                                            String,
-                                            Vec<crate::thread_script::ThreadScript>,
-                                        > = std::collections::HashMap::new();
-                                        for s in enabled {
-                                            if let crate::thread_script::TriggerKind::OnInterval(
-                                                every,
-                                            ) = crate::thread_script::parse_trigger(
-                                                &s.trigger,
-                                                &s.trigger_arg,
-                                            ) {
-                                                let last: i64 = store
-                                                    .thread_kv_get(
-                                                        &s.thread_id,
-                                                        &crate::thread_script::last_run_key(s.id),
-                                                    )
-                                                    .and_then(|v| v.parse().ok())
-                                                    .unwrap_or(0);
-                                                if crate::thread_script::interval_due(
-                                                    last, every, now_sec,
-                                                ) {
-                                                    by_thread
-                                                        .entry(s.thread_id.clone())
-                                                        .or_default()
-                                                        .push(s);
+                                    crate::thread_script::with_current_data_scope(
+                                        &query_scope,
+                                        || {
+                                            let mut out = Vec::new();
+                                            // DB của acc đang dùng (per-acc path).
+                                            let db = crate::store::db_path_for_account(&login_uin);
+                                            {
+                                                let store = match crate::store::MessageStore::open(&db) {
+                                                    Ok(s) => s,
+                                                    Err(_) => return out,
+                                                };
+                                                let enabled = store.all_enabled_scripts();
+                                                if enabled.is_empty() {
+                                                    return out;
+                                                }
+                                                // RAM snapshot threads từ cache disk (không block UI).
+                                                let threads = crate::chat::load_threads_cache_for(&login_uin);
+                                                // Gom theo thread: chỉ script interval + tới hạn.
+                                                let mut by_thread: std::collections::HashMap<
+                                                    String,
+                                                    Vec<crate::thread_script::ThreadScript>,
+                                                > = std::collections::HashMap::new();
+                                                for s in enabled {
+                                                    if let crate::thread_script::TriggerKind::OnInterval(
+                                                        every,
+                                                    ) = crate::thread_script::parse_trigger(
+                                                        &s.trigger,
+                                                        &s.trigger_arg,
+                                                    ) {
+                                                        let last: i64 = store
+                                                            .thread_kv_get(
+                                                                &s.thread_id,
+                                                                &crate::thread_script::last_run_key(s.id),
+                                                            )
+                                                            .and_then(|v| v.parse().ok())
+                                                            .unwrap_or(0);
+                                                        if crate::thread_script::interval_due(
+                                                            last, every, now_sec,
+                                                        ) {
+                                                            by_thread
+                                                                .entry(s.thread_id.clone())
+                                                                .or_default()
+                                                                .push(s);
+                                                        }
+                                                    }
+                                                }
+                                                for (tid, scripts) in by_thread {
+                                                    out.push((db.clone(), tid, threads.clone(), scripts));
                                                 }
                                             }
-                                        }
-                                        for (tid, scripts) in by_thread {
-                                            out.push((db.clone(), tid, threads.clone(), scripts));
-                                        }
-                                    }
-                                    out
+                                            out
+                                        },
+                                    )
+                                    .unwrap_or_default()
                                 }
                             })
                             .await
                             .unwrap_or_default();
+                            if !scope.is_current() {
+                                continue;
+                            }
                             for (db, tid, snapshot, scripts) in due {
                                 let ev = crate::thread_script::ScriptEvent::interval();
                                 for s in &scripts {
-                                    match crate::thread_script::run_script(
-                                        &db, &snapshot, &tid, s, &ev,
+                                    if !scope.is_current() {
+                                        break;
+                                    }
+                                    match crate::thread_script::run_script_scoped(
+                                        &scope, &db, &snapshot, &tid, s, &ev,
                                     ) {
                                         Ok(res) => {
+                                            if !scope.is_current() {
+                                                break;
+                                            }
                                             for o in res.outbox {
+                                                if !scope.is_current() {
+                                                    break;
+                                                }
                                                 if let Some(wtx) = WORKER_TX.get() {
                                                     let is_group = snapshot
                                                         .iter()
@@ -2523,37 +2548,52 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         .map(|t| t.is_group)
                                                         .unwrap_or(false);
                                                     // Drain outbox qua SendMessage có sẵn.
-                                                    let _ = wtx.send(WorkerCmd::SendMessage {
-                                                        scope: crate::scheduler::ScheduledDispatchScope::capture(),
-                                                        to_id: o.thread_id.clone(),
-                                                        text: o.text.clone(),
-                                                        is_group,
-                                                    });
+                                                    if let Some(command) = super::script_send_command(&scope, o, is_group) {
+                                                        let _ = wtx.send(command);
+                                                    }
                                                 }
                                             }
                                             for t in res.toasts {
+                                                if !scope.is_current() {
+                                                    break;
+                                                }
                                                 let _ = gui_tx_script.send(
                                                     GuiEvent::ScriptToast {
+                                                        scope: scope.clone(),
                                                         thread_id: tid.clone(),
                                                         message: t,
                                                     },
                                                 );
                                             }
-                                            let _ = gui_tx_script.send(
-                                                GuiEvent::ScriptLogsUpdated { thread_id: tid.clone() },
-                                            );
-                                            ctx_script.request_repaint();
+                                            if scope.is_current() {
+                                                let _ = gui_tx_script.send(
+                                                    GuiEvent::ScriptLogsUpdated {
+                                                        scope: scope.clone(),
+                                                        thread_id: tid.clone(),
+                                                    },
+                                                );
+                                                ctx_script.request_repaint();
+                                            }
                                         }
                                         Err(e) => {
-                                            crate::thread_script::persist_error_log(
+                                            if !scope.is_current() {
+                                                break;
+                                            }
+                                            crate::thread_script::persist_error_log_scoped(
+                                                &scope,
                                                 &db,
                                                 &tid,
                                                 &s.name,
                                                 &e.to_string(),
                                             );
-                                            let _ = gui_tx_script.send(
-                                                GuiEvent::ScriptLogsUpdated { thread_id: tid.clone() },
-                                            );
+                                            if scope.is_current() {
+                                                let _ = gui_tx_script.send(
+                                                    GuiEvent::ScriptLogsUpdated {
+                                                        scope: scope.clone(),
+                                                        thread_id: tid.clone(),
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -3189,6 +3229,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let result = persist_account_draft(account_uin.clone(), draft).await;
                             let _ = gui_tx.send(GuiEvent::DraftSaved { account_uin, result });
                         }
+                        WorkerCmd::SaveFailedTextDraft { history, draft } => {
+                            let result = super::account_send::persist_failed_text_draft(history, draft)
+                                .await
+                                .map_err(|error| error.to_string())
+                                .and_then(|saved| {
+                                    if saved {
+                                        Ok(())
+                                    } else {
+                                        Err("Lịch sử đã bị xóa".to_string())
+                                    }
+                                });
+                            let _ = gui_tx.send(GuiEvent::FailedTextDraftSaved(result));
+                        }
                         WorkerCmd::PrepareAddAccount { account_uin, generation, outgoing_draft } => {
                             let current_uin = session.lock().await.login.as_ref()
                                 .map(|login| login.uin.clone()).unwrap_or_default();
@@ -3296,6 +3349,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let _wipe_lock = history_wipe_gate
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
+                                let _data_wipe =
+                                    crate::account_manager::begin_local_data_wipe(&cur_uin);
                                 history_wipe_gen
                                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 if crate::account_manager::is_safe_uin(&cur_uin) {

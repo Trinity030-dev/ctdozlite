@@ -1,5 +1,7 @@
 use zalo_rust::chat::ChatMessage;
-use zalo_rust::gui::{edit_message_command, ComposerAttachmentScope, WorkerCmd};
+use zalo_rust::gui::{
+    edit_message_command, AttachmentConversation, ComposerAttachmentScope, WorkerCmd,
+};
 
 fn original_message() -> ChatMessage {
     ChatMessage {
@@ -15,6 +17,10 @@ fn attachment_results_are_rejected_after_switching_accounts() {
     let scope = ComposerAttachmentScope {
         account_uin: "account-a".into(),
         generation: 3,
+        conversation: AttachmentConversation {
+            thread_id: "thread-a".into(),
+            is_group: false,
+        },
     };
     assert!(scope.is_current("account-a", 3));
     assert!(!scope.is_current("account-b", 3));
@@ -26,6 +32,10 @@ fn attachment_results_are_rejected_after_leaving_and_returning_to_same_account()
     let scope = ComposerAttachmentScope {
         account_uin: "account-a".into(),
         generation: 3,
+        conversation: AttachmentConversation {
+            thread_id: "thread-a".into(),
+            is_group: false,
+        },
     };
     assert!(!scope.is_current("account-a", 4));
     assert!(!scope.is_current("account-a", 5));

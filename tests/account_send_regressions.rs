@@ -143,11 +143,11 @@ async fn quote_sticker_and_edit_completions_keep_original_account_after_switch()
 use std::sync::atomic::AtomicU64;
 use zalo_rust::chat::{ChatMessage, Thread};
 use zalo_rust::gui::{
-    expire_account_session_with, failed_text_message, retain_failed_text_at,
-    retain_failed_text_with_history, sticker_send_result, FailedTextHistory,
+    expire_account_session_with, failed_text_message, persist_failed_text_draft,
+    retain_failed_text_at, retain_failed_text_with_history, sticker_send_result, FailedTextHistory,
 };
 use zalo_rust::message_model::DeliveryState;
-use zalo_rust::store::{MessageStore, StoredMessage, StoredThread};
+use zalo_rust::store::{DraftEntry, MessageStore, StoredMessage, StoredThread};
 
 #[tokio::test]
 async fn auth_expiry_rechecks_original_account_after_waiting_for_session_mutex() {
@@ -367,6 +367,71 @@ async fn late_failure_does_not_resurrect_history_after_wipe_or_same_path_recreat
             0
         );
     }
+}
+
+#[tokio::test]
+async fn failure_captured_before_history_exists_cannot_write_to_a_later_database() {
+    let scratch = tempfile::tempdir().unwrap();
+    let db = scratch
+        .path()
+        .join("history.db")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let history = FailedTextHistory::capture_at(
+        "synthetic-new-history-account",
+        db.clone(),
+        Arc::new(std::sync::Mutex::new(())),
+    );
+    drop(MessageStore::open(&db).unwrap());
+
+    assert!(!retain_failed_text_with_history(
+        db.clone(),
+        "original-recipient".into(),
+        false,
+        failed_text_message(12345, "Stale failure".into(), None),
+        Some(history),
+    )
+    .await
+    .unwrap());
+    assert_eq!(
+        MessageStore::open_existing(&db)
+            .unwrap()
+            .count_messages("original-recipient")
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn recovered_failure_draft_reports_sqlite_write_failure() {
+    let scratch = tempfile::tempdir().unwrap();
+    let db = scratch
+        .path()
+        .join("history.db")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let store = MessageStore::open(&db).unwrap();
+    store.conn.execute_batch(
+        "CREATE TRIGGER reject_draft BEFORE INSERT ON drafts BEGIN SELECT RAISE(ABORT, 'injected draft write failure'); END;",
+    ).unwrap();
+    let history = FailedTextHistory::capture_at(
+        "synthetic-draft-account",
+        db,
+        Arc::new(std::sync::Mutex::new(())),
+    );
+
+    assert!(persist_failed_text_draft(
+        history,
+        DraftEntry {
+            thread_id: "original-recipient".into(),
+            text: "Recovered outgoing draft".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .is_err());
 }
 
 #[tokio::test]

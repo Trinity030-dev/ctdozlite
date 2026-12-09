@@ -105,6 +105,16 @@ pub struct AttachmentSendRequest {
     pub original_hd: bool,
 }
 
+/// Drop only retained, unstarted batches for one account and return their count.
+pub fn discard_recoveries_for_account(
+    requests: &mut std::collections::VecDeque<AttachmentSendRequest>,
+    account_uin: &str,
+) -> usize {
+    let before = requests.len();
+    requests.retain(|request| request.scope.account_uin() != account_uin);
+    before - requests.len()
+}
+
 /// One upload with a fixed session snapshot and its original album metadata.
 pub struct AttachmentUpload {
     pub client_id: u64,

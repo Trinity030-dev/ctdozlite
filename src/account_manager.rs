@@ -119,6 +119,61 @@ static ACCOUNT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static CREDENTIAL_WIPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CREDENTIAL_WIPE_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static LOCAL_DATA_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LOCAL_DATA_WIPE_EPOCHS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::OnceLock::new();
+
+fn local_data_wipe_epochs() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    LOCAL_DATA_WIPE_EPOCHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn bump_local_data_wipe_epoch(uin: &str) {
+    let mut epochs = local_data_wipe_epochs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let epoch = epochs.entry(uin.to_string()).or_default();
+    *epoch = epoch.wrapping_add(1);
+}
+
+/// Lock account-owned SQLite access against a local history wipe.
+pub fn lock_local_data_lifecycle() -> std::sync::MutexGuard<'static, ()> {
+    LOCAL_DATA_LIFECYCLE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Capture the account lifecycle generation used to invalidate delayed account-data work.
+pub fn local_data_wipe_epoch(uin: &str) -> u64 {
+    local_data_wipe_epochs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(uin)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Serialize a history wipe with script SQLite access and invalidate work admitted during it.
+pub struct LocalDataWipeGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    uin: String,
+}
+
+/// Serialize an account history wipe with account-owned SQLite operations.
+pub fn begin_local_data_wipe(uin: &str) -> LocalDataWipeGuard {
+    let guard = lock_local_data_lifecycle();
+    bump_local_data_wipe_epoch(uin);
+    LocalDataWipeGuard {
+        _guard: guard,
+        uin: uin.to_string(),
+    }
+}
+
+impl Drop for LocalDataWipeGuard {
+    fn drop(&mut self) {
+        bump_local_data_wipe_epoch(&self.uin);
+    }
+}
 
 /// Acquire the cross-thread lock serializing credential snapshot writes against wipes.
 fn lock_credential_wipe() -> std::sync::MutexGuard<'static, ()> {
@@ -597,6 +652,9 @@ pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
     if !is_safe_uin(uin) {
         return Ok(());
     }
+    // Account deletion is a local-data lifecycle boundary for scripts belonging to any
+    // account, including a background account that is no longer active in the UI.
+    let _data_wipe = begin_local_data_wipe(uin);
     let dir = accounts_dir_in(data_dir);
     let mut errors = Vec::<String>::new();
 
