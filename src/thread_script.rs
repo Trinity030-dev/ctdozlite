@@ -451,7 +451,7 @@ pub fn with_current_data_scope<T>(
     scope: &crate::scheduler::ScheduledDispatchScope,
     operation: impl FnOnce() -> T,
 ) -> Option<T> {
-    let _guard = crate::account_manager::lock_local_data_lifecycle();
+    let _guard = crate::account_manager::lock_local_data_lifecycle(scope.account_uin()).ok()?;
     scope.is_current_data().then(operation)
 }
 

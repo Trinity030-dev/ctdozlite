@@ -46,6 +46,7 @@ fn script_outbox_keeps_its_scope_when_activation_is_current() {
         to_id,
         text,
         is_group,
+        from_script,
     } = command
     else {
         panic!("script outbox must use the standard message command");
@@ -54,6 +55,7 @@ fn script_outbox_keeps_its_scope_when_activation_is_current() {
     assert_eq!(to_id, "script-thread-a");
     assert_eq!(text, "script output");
     assert!(is_group);
+    assert!(from_script);
 }
 
 #[test]
@@ -123,7 +125,8 @@ fn script_outbox_completed_before_wipe_is_rejected_when_dispatched_afterward() {
     };
 
     {
-        let _wipe = account_manager::begin_local_data_wipe("script-account-a");
+        let _wipe = account_manager::begin_local_data_wipe("script-account-a")
+            .expect("acquire account lifecycle gate");
     }
 
     assert!(script_send_command(&scope, completed_outbox, false).is_none());

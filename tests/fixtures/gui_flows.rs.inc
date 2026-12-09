@@ -1638,6 +1638,361 @@ mod gui_flow_regressions {
 
     #[test]
     #[ignore = "run by Cargo isolated GUI flow wrapper"]
+    fn script_success_and_failure_queued_before_wipe_do_not_restore_content() {
+        let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut app, ctx) = setup("91101");
+        let scope = crate::scheduler::ScheduledDispatchScope::capture();
+        let failed_history = failed_text_history("91101");
+        {
+            let _wipe = crate::account_manager::begin_local_data_wipe("91101").unwrap();
+            std::fs::remove_file(crate::store::db_path_for_account("91101")).unwrap();
+        }
+        drop(
+            crate::store::MessageStore::open(&crate::store::db_path_for_account("91101")).unwrap(),
+        );
+        app.toast_notice = None;
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::ScriptMessageSent {
+                scope: scope.clone(),
+                thread_id: "thread-a".into(),
+                msg: ChatMessage {
+                    id: "stale-script".into(),
+                    text: "wiped script".into(),
+                    ..Default::default()
+                },
+            },
+        );
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::ScriptSendFailed {
+                scope,
+                error: "stale error".into(),
+            },
+        );
+        assert!(app.toast_notice.is_none());
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::TextSendFailed {
+                thread_id: "thread-a".into(),
+                history: Some(failed_history),
+                msg: ChatMessage {
+                    id: "stale-failure".into(),
+                    text: "wiped failure".into(),
+                    ..Default::default()
+                },
+                error: "late request failure".into(),
+            },
+        );
+        assert!(!app.threads[0]
+            .messages
+            .iter()
+            .any(|m| m.id == "stale-script" || m.id == "stale-failure"));
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::TextSendFailed {
+                thread_id: "thread-a".into(),
+                history: None,
+                msg: ChatMessage {
+                    id: "offline-failure".into(),
+                    text: "offline user text".into(),
+                    ..Default::default()
+                },
+                error: "offline".into(),
+            },
+        );
+        assert!(app.threads[0]
+            .messages
+            .iter()
+            .any(|m| m.id == "offline-failure"));
+        let current = crate::scheduler::ScheduledDispatchScope::capture();
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::ScriptMessageSent {
+                scope: current,
+                thread_id: "thread-a".into(),
+                msg: ChatMessage {
+                    id: "current-script".into(),
+                    text: "current script".into(),
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(app.threads[0]
+            .messages
+            .iter()
+            .any(|m| m.id == "current-script"));
+        let scope = drain_commands()
+            .into_iter()
+            .find_map(|command| match command {
+                WorkerCmd::PersistThreads { scope, .. } => Some(scope),
+                _ => None,
+            })
+            .expect("script completion queues generation-owned persistence");
+        let db = crate::store::db_path_for_account("91101");
+        {
+            let _wipe = crate::account_manager::begin_local_data_wipe("91101").unwrap();
+            std::fs::remove_file(&db).unwrap();
+        }
+        assert!(crate::chat::persist_polled_threads(&scope, &db, &app.threads).is_err());
+        assert!(!std::path::Path::new(&db).exists());
+    }
+
+    #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
+    fn stale_refresh_threads_after_wipe_cannot_restore_gui_or_account_data() {
+        let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut app, ctx) = setup("91111");
+        let scope = crate::scheduler::ScheduledDispatchScope::capture();
+        let db = crate::store::db_path_for_account("91111");
+        crate::store::MessageStore::open(&db).expect("seed account history");
+        let cache = crate::account_manager::threads_snapshot_path("91111");
+        crate::chat::save_threads_cache_for("91111", &[thread("stale-refresh")]);
+        {
+            let _wipe = crate::account_manager::begin_local_data_wipe("91111").unwrap();
+            for path in [
+                std::path::PathBuf::from(&db),
+                std::path::PathBuf::from(format!("{db}-wal")),
+                std::path::PathBuf::from(format!("{db}-shm")),
+                cache.clone(),
+            ] {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::ScopedThreadsUpdated {
+                scope,
+                threads: vec![thread("stale-refresh")],
+            },
+        );
+
+        assert!(!app.threads.iter().any(|t| t.id == "stale-refresh"));
+        assert!(!std::path::Path::new(&db).exists());
+        assert!(!cache.exists());
+    }
+
+    #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
+    fn expired_script_send_requests_login_without_creating_failed_user_history() {
+        let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut app, ctx) = setup("91102");
+        let scope = crate::scheduler::ScheduledDispatchScope::capture();
+        let error: anyhow::Error = crate::session::SessionError {
+            code: 600,
+            message: "expired".into(),
+            url: String::new(),
+        }
+        .into();
+        let tx = GuiTx::new(app.event_tx.clone(), ctx.clone());
+        worker::report_script_send_error(scope.clone(), &error, &tx, &ctx);
+        let commands = drain_commands();
+        assert!(commands
+            .iter()
+            .any(|cmd| matches!(cmd, WorkerCmd::RequestQrForAccount { .. })));
+        app.check_events(&ctx);
+        assert!(app.toast_notice.as_ref().unwrap().0.contains("Script"));
+        assert_eq!(app.threads[0].messages.len(), 1);
+        assert!(app.input_message.is_empty());
+        crate::account_manager::set_active_uin("91103");
+        crate::account_manager::set_active_uin("91102");
+        worker::report_script_send_error(scope, &error, &tx, &ctx);
+        assert!(drain_commands().is_empty());
+    }
+
+    #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
+    fn script_load_after_expiry_cannot_consume_new_request_for_same_account() {
+        let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut app, ctx) = setup("91104");
+        let old_scope = crate::scheduler::ScheduledDispatchScope::capture();
+        app.script_loading_threads.insert("thread-a".into(), 1);
+        event(&mut app, &ctx, GuiEvent::SessionExpired("expired".into()));
+        assert!(app.script_loading_threads.is_empty());
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::LoginSuccess {
+                name: "same account".into(),
+                uin: "91104".into(),
+                avatar: None,
+            },
+        );
+        app.script_loading_threads.insert("thread-a".into(), 2);
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::ThreadScriptsLoaded {
+                scope: old_scope,
+                request_id: 1,
+                thread_id: "thread-a".into(),
+                scripts: vec![],
+                logs: vec![],
+            },
+        );
+        assert_eq!(app.script_loading_threads.get("thread-a"), Some(&2));
+        let scope = crate::scheduler::ScheduledDispatchScope::capture();
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::ThreadScriptsLoaded {
+                scope,
+                request_id: 2,
+                thread_id: "thread-a".into(),
+                scripts: vec![],
+                logs: vec![],
+            },
+        );
+        assert!(app.script_loading_threads.is_empty());
+        assert!(app.script_list_cache.contains_key("thread-a"));
+    }
+
+    #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
+    fn draft_storage_error_is_distinct_from_invalidated_history() {
+        let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut app, ctx) = setup("91105");
+        event(&mut app, &ctx, GuiEvent::FailedTextDraftSaved(Ok(false)));
+        assert!(app
+            .toast_notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("lịch sử đã thay đổi"));
+        event(
+            &mut app,
+            &ctx,
+            GuiEvent::FailedTextDraftSaved(Err("database is locked".into())),
+        );
+        assert!(app
+            .toast_notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("Không lưu được bản nháp"));
+        assert!(!app
+            .toast_notice
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("lịch sử đã thay đổi"));
+    }
+
+    #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
+    fn account_deletion_and_privacy_do_not_wait_on_lifecycle_gate_on_gui() {
+        let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut app, ctx) = setup("91106");
+        let gate = crate::account_manager::lock_local_data_lifecycle("91106").unwrap();
+        app.account_switch_pending = true;
+        app.request_saved_account_deletion("91110".into(), &ctx);
+        assert!(!app.deleting_accounts.contains("91110"));
+        app.account_switch_pending = false;
+        let start = std::time::Instant::now();
+        app.request_script_privacy("thread-a", None, &ctx);
+        app.request_saved_account_deletion("91107".into(), &ctx);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "GUI waited on lifecycle gate"
+        );
+        assert!(app.script_privacy_pending.contains_key("thread-a"));
+        app.switch_to_saved_account("91107".into());
+        assert!(
+            !app.account_switch_pending,
+            "an account being deleted cannot become active"
+        );
+        app.toast_notice = None;
+        assert!(!app
+            .event_rx
+            .try_iter()
+            .any(|ev| matches!(ev, GuiEvent::SavedAccountDeleted { .. })));
+        drop(gate);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.script_privacy_pending.contains_key("thread-a") || app.toast_notice.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background task did not finish"
+            );
+            app.check_events(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.script_privacy_cache.contains_key("thread-a"));
+        assert!(!app.deleting_accounts.contains("91107"));
+    }
+
+    #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
+    fn profile_direct_message_preserves_drafts_for_existing_and_new_conversations() {
+        let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (uin, uid) in [("91108", "thread-b"), ("91109", "new-thread")] {
+            let (mut app, ctx) = setup(uin);
+            app.input_message = "original draft".into();
+            app.replying_to = Some(app.threads[0].messages[0].clone());
+            app.mention_profile_sheet = Some(MentionProfileSheet {
+                uid: uid.into(),
+                name: "Synthetic peer".into(),
+                avatar: None,
+                role_label: String::new(),
+                role_kind: String::new(),
+                thread_id: "thread-a".into(),
+                is_group_context: false,
+            });
+            let draw = |app: &mut ZaloGuiApp, events| {
+                ctx.run(input(events), |ctx| {
+                    let pal = app.palette();
+                    app.render_mention_profile_sheet(ctx, &pal);
+                })
+            };
+            draw(&mut app, vec![]);
+            let output = draw(&mut app, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| find_text(&s.shape, "Nhắn tin riêng"))
+                .expect("DM row rendered");
+            for pressed in [true, false] {
+                draw(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(app.threads[app.selected_thread_index].id, uid);
+            assert_eq!(
+                app.draft_map.get("thread-a").map(String::as_str),
+                Some("original draft")
+            );
+            app.input_message = "peer draft".into();
+            let original = app.threads.iter().position(|t| t.id == "thread-a").unwrap();
+            app.switch_thread_with_draft(original);
+            assert_eq!(app.input_message, "original draft");
+            assert_eq!(
+                app.replying_to.as_ref().map(|m| m.id.as_str()),
+                Some("quoted-message")
+            );
+            assert_eq!(
+                app.draft_map.get(uid).map(String::as_str),
+                Some("peer draft")
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "run by Cargo isolated GUI flow wrapper"]
     fn zz_closed_command_channel_retains_text_reply_active_edit_and_attachments() {
         let _guard = GUI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut app, _ctx) = setup("91025");

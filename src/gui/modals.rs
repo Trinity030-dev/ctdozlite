@@ -407,6 +407,53 @@ pub(crate) fn compute_call_per_page(stage_w: f32) -> usize {
     (cols * 2).max(2)
 }
 
+/// Clamp a download or sync progress fraction safely to `[0.0, 1.0]`.
+pub fn clamp_progress_fraction(frac: f32) -> f32 {
+    if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Returns `true` when `text` already opens with an emoji, status symbol, or Lucide icon.
+pub fn toast_has_leading_icon(text: &str) -> bool {
+    let Some(ch) = text.trim_start().chars().next() else {
+        return false;
+    };
+    matches!(
+        ch as u32,
+        0x2139 | 0x2300..=0x27BF | 0x2B00..=0x2BFF | 0xE000..=0xF8FF | 0x1F000..=0x1FAFF
+    )
+}
+
+/// Returns `true` when every active fetch key for the image viewer has exhausted retries.
+pub fn image_viewer_fetch_exhausted(
+    hd_key: Option<&str>,
+    thumb_key: &str,
+    failed: &HashMap<String, (u8, std::time::Instant)>,
+) -> bool {
+    let thumb_done = thumb_key.is_empty() || is_sticker_fetch_exhausted(failed, thumb_key);
+    let hd_done = hd_key.map_or(true, |k| k.is_empty() || is_sticker_fetch_exhausted(failed, k));
+    let has_any = !thumb_key.is_empty() || hd_key.is_some_and(|k| !k.is_empty());
+    has_any && thumb_done && hd_done
+}
+
+fn render_labeled_progress_bar(ui: &mut egui::Ui, frac: f32, label: &str, pal: &ThemePalette) {
+    let safe_frac = clamp_progress_fraction(frac);
+    ui.horizontal(|ui| {
+        ui.add(egui::Spinner::new().size(13.0).color(pal.primary));
+        ui.add_space(4.0);
+        ui.label(RichText::new(label).size(12.0).color(pal.text_primary));
+    });
+    ui.add_space(4.0);
+    ui.add(
+        egui::ProgressBar::new(safe_frac)
+            .desired_height(8.0)
+            .fill(pal.primary),
+    );
+}
+
 impl ZaloGuiApp {
     pub(super) fn render_profile_popover(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.profile_menu_open {
@@ -1364,13 +1411,14 @@ impl ZaloGuiApp {
                         to_id: tid,
                         text,
                         is_group,
+                        from_script: false,
                     });
                 }
                 self.show_toast(format!("{} Đã gửi trả lời nhanh", lucide::CHECK));
             }
             if let Some(tid) = jump_to_tid {
                 if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
-                    self.selected_thread_index = idx;
+                    self.switch_thread_with_draft(idx);
                     self.unread_counts.remove(&tid);
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1432,24 +1480,13 @@ impl ZaloGuiApp {
                     .inner_margin(Margin::symmetric(14.0, 9.0))
                     .show(ui, |ui| {
                         ui.set_max_width((toast_w - 28.0).max(120.0));
-                        let max_r = ui.max_rect();
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                Pos2::new(max_r.left() - 14.0, max_r.top() - 9.0),
-                                Vec2::new(2.0, 32.0),
-                            ),
-                            Rounding {
-                                nw: 10.0,
-                                sw: 10.0,
-                                ne: 0.0,
-                                se: 0.0,
-                            },
-                            pal.primary,
-                        );
+                        let show_dot = !toast_has_leading_icon(&text);
                         ui.horizontal(|ui| {
-                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            ui.painter()
-                                .circle_filled(dr.center(), 4.0, pal.accent_online);
+                            if show_dot {
+                                let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                ui.painter()
+                                    .circle_filled(dr.center(), 4.0, pal.accent_online);
+                            }
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&text)
@@ -1787,7 +1824,7 @@ impl ZaloGuiApp {
 
         if let Some(prof) = open_chat_user {
             if let Some(idx) = self.threads.iter().position(|t| t.id == prof.user_id) {
-                self.selected_thread_index = idx;
+                self.switch_thread_with_draft(idx);
             } else {
                 let opened = Thread {
                     presentation: Default::default(),
@@ -1828,8 +1865,11 @@ impl ZaloGuiApp {
                         }
                     }
                 }
+                if !self.threads.is_empty() {
+                    self.selected_thread_index += 1;
+                }
                 self.threads.insert(0, opened);
-                self.selected_thread_index = 0;
+                self.switch_thread_with_draft(0);
                 self.persist_threads_async();
             }
             self.search_query.clear();
@@ -2602,18 +2642,7 @@ impl ZaloGuiApp {
                                             }
 
                                             if let Some(target) = delete_target {
-                                                self.discard_account_attachment_recovery(&target);
-                                                match crate::account_manager::delete_saved_account(&target) {
-                                                    Ok(()) => {
-                                                        self.show_toast("✅ Đã xóa tài khoản đã lưu khỏi thiết bị.");
-                                                    }
-                                                    Err(e) => {
-                                                        self.show_toast(format!(
-                                                            "⚠️ Không thể xóa hết dữ liệu tài khoản: {e}"
-                                                        ));
-                                                    }
-                                                }
-                                                self.refresh_saved_credentials_cache();
+                                                self.request_saved_account_deletion(target, ctx);
                                             }
 
                                             ui.add_space(14.0);
@@ -2830,10 +2859,11 @@ impl ZaloGuiApp {
                                                             0.05
                                                         };
                                                         let pct = (safe_prog * 100.0).round() as u32;
-                                                        ui.add(
-                                                            egui::ProgressBar::new(safe_prog)
-                                                                .text(format!("{pct}%"))
-                                                                .animate(true),
+                                                        render_labeled_progress_bar(
+                                                            ui,
+                                                            safe_prog,
+                                                            &format!("Tiến độ đồng bộ: {pct}%"),
+                                                            pal,
                                                         );
                                                         ui.add_space(6.0);
                                                         ui.label(
@@ -3214,86 +3244,71 @@ impl ZaloGuiApp {
                                                 .inner_margin(Margin::symmetric(14.0, 12.0))
                                                 .show(ui, |ui| {
                                                     ui.set_min_width(inner_w - 28.0);
-                                                    let header_resp = ui
-                                                        .horizontal(|ui| {
-                                                            let (ic_r, _) = ui.allocate_exact_size(
-                                                                Vec2::splat(28.0),
-                                                                Sense::hover(),
+                                                    let header_resp = clickable_full_row(ui, pal, |ui| {
+                                                        let (ic_r, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(28.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        draw_lucide_icon(
+                                                            ui.painter(),
+                                                            ic_r.center(),
+                                                            lucide::IMAGE,
+                                                            17.0,
+                                                            pal.text_secondary,
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        ui.vertical(|ui| {
+                                                            ui.set_max_width(
+                                                                (inner_w - 170.0).max(140.0),
                                                             );
-                                                            draw_lucide_icon(
-                                                                ui.painter(),
-                                                                ic_r.center(),
-                                                                lucide::IMAGE,
-                                                                17.0,
-                                                                pal.text_secondary,
+                                                            ui.label(
+                                                                RichText::new("Tin nhắn media")
+                                                                    .color(pal.text_primary)
+                                                                    .size(13.5)
+                                                                    .strong(),
                                                             );
-                                                            ui.add_space(4.0);
-                                                            ui.vertical(|ui| {
-                                                                ui.set_max_width(
-                                                                    (inner_w - 170.0).max(140.0),
-                                                                );
-                                                                ui.label(
-                                                                    RichText::new("Tin nhắn media")
-                                                                        .color(pal.text_primary)
-                                                                        .size(13.5)
-                                                                        .strong(),
-                                                                );
-                                                                ui.add_space(2.0);
-                                                                ui.label(
-                                                                    RichText::new("Dữ liệu ảnh, video, file, và tệp ghi âm của bạn được lưu trên máy này")
-                                                                        .color(pal.text_secondary)
-                                                                        .size(11.8),
-                                                                );
-                                                            });
-                                                            ui.with_layout(
-                                                                Layout::right_to_left(Align::Center),
-                                                                |ui| {
-                                                                    let chev = if self.storage_media_expanded {
-                                                                        lucide::CHEVRON_DOWN
-                                                                    } else {
-                                                                        lucide::CHEVRON_RIGHT
-                                                                    };
-                                                                    let (ch_r, ch_resp) = ui
-                                                                        .allocate_exact_size(
-                                                                            Vec2::splat(24.0),
-                                                                            Sense::click(),
-                                                                        );
-                                                                    draw_lucide_icon(
-                                                                        ui.painter(),
-                                                                        ch_r.center(),
-                                                                        chev,
-                                                                        15.0,
-                                                                        pal.text_secondary,
+                                                            ui.add_space(2.0);
+                                                            ui.label(
+                                                                RichText::new("Dữ liệu ảnh, video, file, và tệp ghi âm của bạn được lưu trên máy này")
+                                                                    .color(pal.text_secondary)
+                                                                    .size(11.8),
+                                                            );
+                                                        });
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                let chev = if self.storage_media_expanded {
+                                                                    lucide::CHEVRON_DOWN
+                                                                } else {
+                                                                    lucide::CHEVRON_RIGHT
+                                                                };
+                                                                let (ch_r, _) = ui
+                                                                    .allocate_exact_size(
+                                                                        Vec2::splat(24.0),
+                                                                        Sense::hover(),
                                                                     );
-                                                                    if ch_resp
-                                                                        .on_hover_cursor(
-                                                                            CursorIcon::PointingHand,
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        self.storage_media_expanded =
-                                                                            !self.storage_media_expanded;
-                                                                    }
-                                                                    ui.add_space(6.0);
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            crate::storage_manager::format_bytes(
-                                                                                snap.media_total_bytes,
-                                                                            ),
-                                                                        )
-                                                                        .color(pal.text_primary)
-                                                                        .size(14.5)
-                                                                        .strong(),
-                                                                    );
-                                                                },
-                                                            );
-                                                        })
-                                                        .response;
-                                                    if header_resp
-                                                        .interact(Sense::click())
-                                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                                        .clicked()
-                                                    {
+                                                                draw_lucide_icon(
+                                                                    ui.painter(),
+                                                                    ch_r.center(),
+                                                                    chev,
+                                                                    15.0,
+                                                                    pal.text_secondary,
+                                                                );
+                                                                ui.add_space(6.0);
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        crate::storage_manager::format_bytes(
+                                                                            snap.media_total_bytes,
+                                                                        ),
+                                                                    )
+                                                                    .color(pal.text_primary)
+                                                                    .size(14.5)
+                                                                    .strong(),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    if header_resp.clicked() {
                                                         self.storage_media_expanded =
                                                             !self.storage_media_expanded;
                                                     }
@@ -5179,10 +5194,11 @@ impl ZaloGuiApp {
                                                                 "Đang tải gói cập nhật: {dl_mb:.1} MB…"
                                                             )
                                                         };
-                                                        ui.add(
-                                                            egui::ProgressBar::new(frac)
-                                                                .text(p_txt)
-                                                                .animate(true),
+                                                        render_labeled_progress_bar(
+                                                            ui,
+                                                            frac,
+                                                            &p_txt,
+                                                            pal,
                                                         );
                                                         ui.add_space(4.0);
                                                         ui.label(
@@ -6193,7 +6209,7 @@ impl ZaloGuiApp {
                             } else {
                                 format!("Đang tải bản cập nhật: {dl_mb:.1} MB…")
                             };
-                            ui.add(egui::ProgressBar::new(frac).text(p_txt).animate(true));
+                            render_labeled_progress_bar(ui, frac, &p_txt, pal);
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
@@ -7145,7 +7161,7 @@ impl ZaloGuiApp {
             self.show_toast("Đã lưu ghi chú");
         }
         if let Some((idx, mid)) = jump_to {
-            self.selected_thread_index = idx;
+            self.switch_thread_with_draft(idx);
             self.filter_starred_only = false;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
@@ -7838,6 +7854,7 @@ impl ZaloGuiApp {
                                             to_id: call.partner_id.clone(),
                                             text: tpl,
                                             is_group: false,
+                                            from_script: false,
                                         });
                                     }
                                     self.show_toast("Đã từ chối và gửi phản hồi nhanh");
@@ -9578,11 +9595,7 @@ impl ZaloGuiApp {
         }
     }
 
-    pub(super) fn render_saved_accounts_on_login(
-        &mut self,
-        ui: &mut egui::Ui,
-        pal: &ThemePalette,
-    ) {
+    pub(super) fn render_saved_accounts_on_login(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let saved = crate::account_manager::list_saved_accounts(&self.user_uin);
         if saved.is_empty() {
             return;
@@ -9713,12 +9726,7 @@ impl ZaloGuiApp {
             self.switch_to_saved_account(target_uin);
         }
         if let Some(uin) = delete_uin {
-            self.discard_account_attachment_recovery(&uin);
-            match crate::account_manager::delete_saved_account(&uin) {
-                Ok(()) => self.show_toast("Đã xóa tài khoản đã lưu khỏi thiết bị"),
-                Err(e) => self.show_toast(format!("⚠️ {e}")),
-            }
-            self.refresh_saved_credentials_cache();
+            self.request_saved_account_deletion(uin, ui.ctx());
         }
     }
 
@@ -10312,6 +10320,7 @@ impl ZaloGuiApp {
                             to_id: target_id,
                             text: note_text.clone(),
                             is_group: target_is_group,
+                            from_script: false,
                         });
                     }
                 }
@@ -10516,8 +10525,11 @@ impl ZaloGuiApp {
         } else if action_open_dm {
             let uid = sheet.uid.clone();
             if let Some(idx) = self.threads.iter().position(|t| t.id == uid && !t.is_group) {
-                self.selected_thread_index = idx;
+                self.switch_thread_with_draft(idx);
             } else {
+                if !self.threads.is_empty() {
+                    self.selected_thread_index += 1;
+                }
                 self.threads.insert(
                     0,
                     Thread {
@@ -10533,7 +10545,7 @@ impl ZaloGuiApp {
                         vanish: None,
                     },
                 );
-                self.selected_thread_index = 0;
+                self.switch_thread_with_draft(0);
                 self.persist_threads_async();
             }
             self.show_toast(format!("Đã mở cuộc trò chuyện với {}", sheet.name));
@@ -10773,15 +10785,83 @@ impl ZaloGuiApp {
                         Rounding::same(8.0),
                         Stroke::new(1.0_f32, pal.border),
                     );
-                    painter.text(
-                        img_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Đang tải hình ảnh…",
-                        FontId::proportional(13.0),
-                        pal.text_primary,
+                    let exhausted = image_viewer_fetch_exhausted(
+                        viewer.hd_tex_key.as_deref(),
+                        &viewer.tex_key,
+                        &self.failed_stickers,
                     );
+                    if exhausted {
+                        painter.text(
+                            img_rect.center() - Vec2::new(0.0, 14.0),
+                            egui::Align2::CENTER_CENTER,
+                            "Không thể tải hình ảnh (ảnh lỗi hoặc đã hết hạn)",
+                            FontId::proportional(13.0),
+                            pal.text_primary,
+                        );
+                        let retry_r = Rect::from_center_size(
+                            img_rect.center() + Vec2::new(0.0, 20.0),
+                            Vec2::new(124.0, 30.0),
+                        );
+                        let retry_resp = ui
+                            .interact(retry_r, Id::new("img_viewer_retry"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        painter.rect_filled(
+                            retry_r,
+                            Rounding::same(6.0),
+                            if retry_resp.hovered() {
+                                pal.primary_hover
+                            } else {
+                                pal.primary
+                            },
+                        );
+                        painter.text(
+                            retry_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "↻ Thử tải lại",
+                            FontId::proportional(12.5),
+                            Color32::WHITE,
+                        );
+                        if retry_resp.clicked() {
+                            self.failed_stickers.remove(&viewer.tex_key);
+                            self.loading_stickers.remove(&viewer.tex_key);
+                            if let Some(hk) = viewer.hd_tex_key.take() {
+                                self.failed_stickers.remove(&hk);
+                                self.loading_stickers.remove(&hk);
+                            }
+                            if let Some(g) = viewer
+                                .gallery
+                                .get(viewer.gallery_index)
+                                .filter(|g| !g.thumb_url.is_empty())
+                            {
+                                self.request_sticker_image(
+                                    viewer.tex_key.clone(),
+                                    g.thumb_url.clone(),
+                                );
+                            }
+                            viewer.hd_tex_key = self.request_hd_texture(&viewer.full_url);
+                        }
+                    } else {
+                        if viewer.hd_tex_key.is_none()
+                            && !viewer.full_url.is_empty()
+                            && !self.loading_stickers.contains(&viewer.tex_key)
+                        {
+                            viewer.hd_tex_key = self.request_hd_texture(&viewer.full_url);
+                        }
+                        painter.text(
+                            img_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Đang tải hình ảnh…",
+                            FontId::proportional(13.0),
+                            pal.text_primary,
+                        );
+                    }
                     if bg_resp.clicked() {
-                        should_close = true;
+                        let ptr = bg_resp
+                            .interact_pointer_pos()
+                            .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+                        if ptr.map(|p| !img_rect.contains(p)).unwrap_or(false) {
+                            should_close = true;
+                        }
                     }
                 }
 
@@ -12746,7 +12826,7 @@ impl ZaloGuiApp {
                 if let Some((tid, is_grp)) = open_thread_id {
                     if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
                         let have = self.threads[idx].messages.len();
-                        self.selected_thread_index = idx;
+                        self.switch_thread_with_draft(idx);
                         self.contacts_view_open = false;
                         self.thread_filter = ThreadFilter::All;
                         if is_grp {

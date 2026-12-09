@@ -19,5 +19,6 @@ pub fn script_send_command(
         to_id: message.thread_id,
         text: message.text,
         is_group,
+        from_script: true,
     })
 }

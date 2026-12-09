@@ -42,6 +42,7 @@ pub(crate) mod workspace;
 pub use script_dispatch::script_send_command;
 
 mod attachment_send;
+pub use crate::media::run_bounded_pipe_command;
 use account_send::finish_account_send;
 pub use account_send::{
     dispatch_account_send_with, expire_account_session_with, failed_text_message,
@@ -59,9 +60,11 @@ pub use messages::{
     compute_video_thumb_size, cover_uv_for, image_file_preview_size, media_source_size,
     parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size, InlineMdRun,
 };
+pub use modals::{clamp_progress_fraction, image_viewer_fetch_exhausted, toast_has_leading_icon};
 pub use modals::{map_viewer_wheel_zoom, schedule_editor_target, ScheduleEditorState};
 use poll_card::*;
 use stickers::*;
+pub use theme::clickable_row_with_bg;
 use theme::*;
 pub use theme::{emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
 pub use voice_send::{dispatch_voice_send_with, VoiceSendRequest};
@@ -753,11 +756,96 @@ pub enum BackupImageError {
     Permanent,
 }
 
+/// Request token tying an in-flight local SQLite page load to the selected account, conversation, and epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalHistoryRequest {
+    account: String,
+    thread_id: String,
+    epoch: u64,
+    sequence: u64,
+}
+
+impl LocalHistoryRequest {
+    pub fn new(account: &str, thread_id: &str, epoch: u64, sequence: u64) -> Self {
+        Self {
+            account: account.into(),
+            thread_id: thread_id.into(),
+            epoch,
+            sequence,
+        }
+    }
+
+    pub fn is_current(
+        &self,
+        pending: Option<&Self>,
+        account: &str,
+        thread_id: &str,
+        epoch: u64,
+    ) -> bool {
+        pending == Some(self) && self.targets(account, thread_id, epoch)
+    }
+
+    pub(super) fn targets(&self, account: &str, thread_id: &str, epoch: u64) -> bool {
+        self.account == account && self.thread_id == thread_id && self.epoch == epoch
+    }
+
+    pub(super) fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub(super) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+/// Select the most recent non-hidden conversation when startup loads sidebar summaries without message bodies.
+pub fn startup_selected_thread_index(threads: &[Thread], hidden: &HashSet<String>) -> Option<usize> {
+    let newest = |thread: &Thread| {
+        crate::clock::normalize_ts_ms(
+            thread
+                .messages
+                .last()
+                .map_or(thread.presentation.last_message_ts, |m| m.ts),
+        )
+    };
+    threads
+        .iter()
+        .enumerate()
+        .filter(|(_, thread)| !thread.presentation.hidden && !hidden.contains(&thread.id))
+        .max_by_key(|(_, thread)| newest(thread))
+        .or_else(|| threads.iter().enumerate().max_by_key(|(_, thread)| newest(thread)))
+        .map(|(index, _)| index)
+}
+
 pub enum GuiEvent {
+    /// Script completions retain their data generation until the GUI consumes them.
+    ScriptMessageSent {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        thread_id: String,
+        msg: ChatMessage,
+    },
+    ScriptSendFailed {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        error: String,
+    },
+    SavedAccountDeleted {
+        uin: String,
+        result: Result<(), String>,
+    },
     /// Authentication failure restricted to the account whose request failed.
-    AccountSessionExpired { account_uin: String, reason: String },
+    AccountSessionExpired {
+        account_uin: String,
+        reason: String,
+    },
     /// A quote, sticker, or edit completion owned by the submitting account.
-    AccountSendFinished { account_uin: String, result: AccountSendResult },
+    AccountSendFinished {
+        account_uin: String,
+        result: AccountSendResult,
+    },
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
         request_id: u64,
@@ -800,6 +888,20 @@ pub enum GuiEvent {
     },
     LoginFailed(String),
     ThreadsUpdated(Vec<Thread>),
+    /// A refresh snapshot that is still owned by its submitting account generation.
+    ScopedThreadsUpdated {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        threads: Vec<Thread>,
+    },
+    StartupThreadsLoaded {
+        account: String,
+        epoch: u64,
+        threads: Vec<Thread>,
+    },
+    LocalHistoryLoaded {
+        request: LocalHistoryRequest,
+        thread: Option<Thread>,
+    },
     /// A batch received directly from a live message transport.
     LiveThreadsUpdated(Vec<Thread>),
     /// Hydrated historical messages loaded from SQLite/cloud; merged for display without firing live triggers.
@@ -861,7 +963,9 @@ pub enum GuiEvent {
         error: String,
     },
     /// Definitely unstarted work retained for explicit recovery in the originating chat.
-    AttachmentBatchInterrupted { request: AttachmentSendRequest },
+    AttachmentBatchInterrupted {
+        request: AttachmentSendRequest,
+    },
     /// Files resolved by a picker, paste or drop, ready to join the composer queue.
     AttachmentsPrepared {
         scope: ComposerAttachmentScope,
@@ -1173,12 +1277,19 @@ pub enum GuiEvent {
     BackgroundAccountActivity(crate::background_accounts::BackgroundActivity),
     /// The switch was rejected; the previous account and its composer remain active.
     AccountSwitchFailed(String),
+    LocalDataWipeFailed(String),
     /// Ordered background persistence of an account-owned composer snapshot.
     DraftSaved {
         account_uin: String,
         result: Result<(), String>,
     },
-    FailedTextDraftSaved(Result<(), String>),
+    FailedTextDraftSaved(Result<bool, String>),
+    ScriptPrivacyLoaded {
+        scope: crate::scheduler::ScheduledDispatchScope,
+        request_id: u64,
+        thread_id: String,
+        result: Result<bool, String>,
+    },
     /// Draft and session snapshot preparation before opening the add-account login screen.
     AddAccountPrepared {
         account_uin: String,
@@ -1216,7 +1327,6 @@ pub enum GuiEvent {
     /// 1..n reminder tới giờ (worker tick claim) → toast + click nhảy tới tin (WaveA1).
     ReminderDue(Vec<crate::store::ReminderItem>),
     /// Danh sách reminder thay đổi (thêm/xoá) → refresh modal (WaveA1).
-
     ReminderListUpdated,
     /// Script per-thread chạy xong → toast output (worker tick / on_message / chạy thử).
     ScriptToast {
@@ -1238,10 +1348,13 @@ pub enum GuiEvent {
         thread_id: String,
     },
     /// Kết quả tóm tắt nhóm chạy off-UI-thread (`INV-3`).
-    GroupSummaryReady { message: String },
+    GroupSummaryReady {
+        message: String,
+    },
     /// Danh sách script của thread đã nạp từ SQLite off-UI-thread (`INV-3`).
     ThreadScriptsLoaded {
         scope: crate::scheduler::ScheduledDispatchScope,
+        request_id: u64,
         thread_id: String,
         scripts: Vec<crate::thread_script::ThreadScript>,
         logs: Vec<crate::thread_script::ScriptLog>,
@@ -1266,7 +1379,9 @@ pub enum GuiEvent {
         logs: Vec<crate::thread_script::ScriptLog>,
     },
     /// Worker detected an OS sleep/hibernate wall-clock jump exceeding the threshold.
-    SystemWakeDetected { jump_secs: i64 },
+    SystemWakeDetected {
+        jump_secs: i64,
+    },
     /// Periodic 5-second watchdog heartbeat emitted only when idle auto-lock is active.
     LockWatchdogTick,
     /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
@@ -2367,7 +2482,11 @@ pub struct ZaloGuiApp {
     script_tab: usize,
     script_list_cache: HashMap<String, Vec<crate::thread_script::ThreadScript>>,
     script_logs_cache: HashMap<String, Vec<crate::thread_script::ScriptLog>>,
-    script_loading_threads: HashSet<String>,
+    script_loading_threads: HashMap<String, u64>,
+    script_privacy_cache: HashMap<String, bool>,
+    script_privacy_pending: HashMap<String, u64>,
+    script_request_sequence: u64,
+    deleting_accounts: HashSet<String>,
     script_editing_id: Option<i64>,
     script_name_draft: String,
     script_trigger_draft: String,
@@ -2487,6 +2606,9 @@ pub struct ZaloGuiApp {
     event_tx: Sender<GuiEvent>,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
     chat_render_window: (String, usize),
+    local_history_request: Option<LocalHistoryRequest>,
+    local_history_sequence: u64,
+    local_history_failed: bool,
     quote_jump: Option<QuoteJump>,
     /// Twemoji textures painted over emoji glyphs at the end of each frame.
     color_emoji: color_emoji::ColorEmoji,
@@ -2682,8 +2804,6 @@ impl ZaloGuiApp {
         );
         set_backup_media_scope(&user_uin);
 
-        // main() already read threads_cache.json and hydrated it from SQLite; reading, merging,
-        // hydrating and rewriting the cache again here doubled startup I/O.
         let mut threads = initial_threads;
         if let Some(li) = session.login.as_ref() {
             if !li.send2me_id.is_empty() {
@@ -2717,21 +2837,8 @@ impl ZaloGuiApp {
                     .map(|t| t.id.clone()),
             );
         }
-        let selected_thread_index = threads
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                !loaded_settings.hidden_threads.contains(&t.id) && !t.presentation.hidden
-            })
-            .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
-            .or_else(|| {
-                threads
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
-            })
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
+        let selected_thread_index =
+            startup_selected_thread_index(&threads, &loaded_settings.hidden_threads).unwrap_or(0);
         let startup_sched_db = crate::store::db_path_for_account(&user_uin);
         let cfg_res = crate::app_lock::AppLockConfig::load_default();
         let has_creds = crate::account_manager::has_any_saved_credentials();
@@ -2885,7 +2992,11 @@ impl ZaloGuiApp {
             script_tab: 0,
             script_list_cache: HashMap::new(),
             script_logs_cache: HashMap::new(),
-            script_loading_threads: HashSet::new(),
+            script_loading_threads: HashMap::new(),
+            script_privacy_cache: HashMap::new(),
+            script_privacy_pending: HashMap::new(),
+            script_request_sequence: 0,
+            deleting_accounts: HashSet::new(),
             script_editing_id: None,
             script_name_draft: String::new(),
             script_trigger_draft: "manual".to_string(),
@@ -2987,6 +3098,9 @@ impl ZaloGuiApp {
             event_rx: rx,
             event_tx: tx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
+            local_history_request: None,
+            local_history_sequence: 0,
+            local_history_failed: false,
             quote_jump: None,
             color_emoji: Default::default(),
             ime_active: false,
@@ -3152,9 +3266,15 @@ pub(crate) fn can_attempt_sticker_fetch(
 }
 
 /// Canonical cache key for photo/link thumbnails so `.jxl` and `.jpg` variants share one texture and cache file.
-pub(crate) fn thumb_cache_key(url: &str) -> String {
+pub fn thumb_cache_key(url: &str) -> String {
     let canonical = crate::store::jxl_to_jpg_url(url);
     media_texture_key("thumb_", &canonical)
+}
+
+/// Canonical cache key for full-resolution image viewer textures so `.jxl` and `.jpg` share one cache entry.
+pub fn hd_cache_key(url: &str) -> String {
+    let canonical = crate::store::jxl_to_jpg_url(url);
+    media_texture_key("hd_", &canonical)
 }
 
 fn media_texture_key(prefix: &str, url: &str) -> String {
@@ -3836,6 +3956,75 @@ impl ZaloGuiApp {
         ))
     }
 
+    /// Load or persist script privacy off the render thread, using the script/wipe gate.
+    fn request_script_privacy(
+        &mut self,
+        thread_id: &str,
+        write: Option<bool>,
+        ctx: &egui::Context,
+    ) {
+        if self.script_privacy_pending.contains_key(thread_id) {
+            return;
+        }
+        self.script_request_sequence += 1;
+        let request_id = self.script_request_sequence;
+        self.script_privacy_pending
+            .insert(thread_id.to_string(), request_id);
+        let scope = crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin);
+        let thread_id = thread_id.to_string();
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let db = crate::store::db_path_for_account(scope.account_uin());
+            let result = crate::thread_script::with_current_data_scope(
+                &scope,
+                || -> anyhow::Result<bool> {
+                    let mut store = crate::store::MessageStore::open(&db)?;
+                    if let Some(allowed) = write {
+                        store.thread_kv_set(
+                            &thread_id,
+                            crate::thread_script::PRIVACY_KEY,
+                            if allowed { "true" } else { "false" },
+                        )?;
+                    }
+                    Ok(crate::thread_script::privacy_allowed(&store, &thread_id))
+                },
+            )
+            .unwrap_or_else(|| Err(anyhow::anyhow!("Dữ liệu tài khoản đã thay đổi")))
+            .map_err(|error| error.to_string());
+            let _ = tx.send(GuiEvent::ScriptPrivacyLoaded {
+                scope,
+                request_id,
+                thread_id,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn reset_script_privacy(&mut self) {
+        self.script_privacy_cache.clear();
+        self.script_privacy_pending.clear();
+    }
+
+    fn request_saved_account_deletion(&mut self, uin: String, ctx: &egui::Context) {
+        if self.account_switch_pending
+            || uin == self.user_uin
+            || !self.deleting_accounts.insert(uin.clone())
+        {
+            return;
+        }
+        self.discard_account_attachment_recovery(&uin);
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::account_manager::delete_saved_account(&uin)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(GuiEvent::SavedAccountDeleted { uin, result });
+            ctx.request_repaint();
+        });
+    }
+
     /// Save a departing thread's draft in RAM and in the worker's ordered write queue.
     pub(super) fn save_current_draft(&mut self) {
         let Some((account_uin, draft)) = self.current_account_draft() else {
@@ -3909,8 +4098,12 @@ impl ZaloGuiApp {
         let new_tid = self.threads[new_index].id.clone();
         if old_tid == new_tid {
             self.selected_thread_index = new_index;
+            if self.local_history_failed {
+                self.local_history_request = None;
+            }
             return;
         }
+        self.local_history_request = None;
         if let Some(em) = self.editing_message.take() {
             self.input_message = em.draft;
         }
@@ -3928,6 +4121,37 @@ impl ZaloGuiApp {
         self.filter_starred_only = false;
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
+    }
+
+    pub(super) fn load_selected_local_history(&mut self) {
+        if !self.is_logged_in {
+            return;
+        }
+        let Some(thread) = self.threads.get(self.selected_thread_index) else {
+            return;
+        };
+        let Some(worker) = WORKER_TX.get() else {
+            return;
+        };
+        let epoch = crate::account_manager::account_epoch();
+        if self
+            .local_history_request
+            .as_ref()
+            .is_some_and(|r| r.targets(&self.user_uin, &thread.id, epoch))
+        {
+            return;
+        }
+        self.local_history_sequence = self.local_history_sequence.wrapping_add(1);
+        let request = LocalHistoryRequest::new(
+            &self.user_uin,
+            &thread.id,
+            epoch,
+            self.local_history_sequence,
+        );
+        if worker.send(WorkerCmd::LoadLocalHistory(request.clone())).is_ok() {
+            self.local_history_request = Some(request);
+            self.local_history_failed = false;
+        }
     }
 
     /// Tải lại badge nháp + list reminder từ DB acc hiện tại (WaveA1).
@@ -4023,6 +4247,12 @@ impl ZaloGuiApp {
     fn maybe_refresh_board_pins(&mut self) {}
 
     fn persist_threads_async(&self) {
+        self.persist_threads_scoped(
+            crate::scheduler::ScheduledDispatchScope::capture_for_account(&self.user_uin),
+        );
+    }
+
+    fn persist_threads_scoped(&self, scope: crate::scheduler::ScheduledDispatchScope) {
         self.publish_known_threads();
         if self.user_uin.is_empty() {
             return;
@@ -4030,7 +4260,7 @@ impl ZaloGuiApp {
         let snapshot = self.threads.clone();
         if let Some(wtx) = WORKER_TX.get() {
             let _ = wtx.send(WorkerCmd::PersistThreads {
-                uin: self.user_uin.clone(),
+                scope,
                 threads: snapshot,
             });
         }
@@ -4543,6 +4773,8 @@ impl ZaloGuiApp {
             watch.clear();
         }
         self.selected_thread_index = 0;
+        self.local_history_request = None;
+        self.local_history_failed = false;
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
@@ -4561,6 +4793,7 @@ impl ZaloGuiApp {
         self.script_list_cache.clear();
         self.script_logs_cache.clear();
         self.script_loading_threads.clear();
+        self.reset_script_privacy();
         self.script_editing_id = None;
         self.script_output.clear();
         self.group_note_loading.clear();
@@ -4665,7 +4898,10 @@ impl ZaloGuiApp {
             MAX_TEXTURE_UPLOADS_PER_FRAME,
         );
         for (key, PendingTextureUpload { image, backup }) in batch {
-            if backup.as_ref().is_some_and(|(scope, _)| !scope.is_current()) {
+            if backup
+                .as_ref()
+                .is_some_and(|(scope, _)| !scope.is_current())
+            {
                 self.loading_stickers.remove(&key);
                 continue;
             }
@@ -4694,6 +4930,31 @@ impl ZaloGuiApp {
                 continue;
             }
             let event = match event {
+                GuiEvent::ScriptMessageSent { scope, thread_id, msg }
+                    if self.is_logged_in && scope.matches_account(&self.user_uin) && scope.is_current_data() => {
+                    if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == thread_id) {
+                        thread.preview = msg.text.clone();
+                        thread.time = msg.time.clone();
+                        merge_sent_message(thread, msg);
+                        self.persist_threads_scoped(scope);
+                    }
+                    continue;
+                }
+                GuiEvent::ScriptSendFailed { scope, error }
+                    if self.is_logged_in && scope.matches_account(&self.user_uin) && scope.is_current_data() => {
+                    self.show_toast(format!("⚠️ Script không gửi được tin nhắn: {error}"));
+                    continue;
+                }
+                GuiEvent::ScriptMessageSent { .. } | GuiEvent::ScriptSendFailed { .. } => continue,
+                GuiEvent::SavedAccountDeleted { uin, result } => {
+                    self.deleting_accounts.remove(&uin);
+                    match result {
+                        Ok(()) => self.show_toast("Đã xóa tài khoản đã lưu khỏi thiết bị"),
+                        Err(error) => self.show_toast(format!("⚠️ Không thể xóa hết dữ liệu tài khoản: {error}")),
+                    }
+                    self.refresh_saved_credentials_cache();
+                    continue;
+                }
                 GuiEvent::AccountSessionExpired { account_uin, reason }
                     if self.is_logged_in && account_uin == self.user_uin => GuiEvent::SessionExpired(reason),
                 GuiEvent::AccountSessionExpired { .. } => continue,
@@ -4761,7 +5022,11 @@ impl ZaloGuiApp {
                     error,
                 } => {
                     let mut text = msg.text.clone();
-                    if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    let history_current = history
+                        .as_ref()
+                        .is_none_or(FailedTextHistory::is_current);
+                    if history_current {
+                        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         let client_id = msg.client_message_id.clone();
                         merge_sent_message(thread, msg);
                         if thread.messages.iter().any(|message| {
@@ -4780,6 +5045,7 @@ impl ZaloGuiApp {
                         if let Some(last) = thread.messages.last() {
                             thread.preview = last.text.clone();
                         }
+                        }
                     }
                     GuiEvent::SendFailed {
                         thread_id,
@@ -4790,6 +5056,7 @@ impl ZaloGuiApp {
                 }
                 event => event,
             };
+            let startup_summaries = matches!(&event, GuiEvent::StartupThreadsLoaded { .. });
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
             let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
             if let GuiEvent::HistoryThreadsLoaded { account_uin, .. } = &event {
@@ -4800,6 +5067,31 @@ impl ZaloGuiApp {
                     continue;
                 }
             }
+            let event = match event {
+                GuiEvent::StartupThreadsLoaded {
+                    account,
+                    epoch,
+                    threads,
+                } => {
+                    if self.user_uin != account || crate::account_manager::account_epoch() != epoch {
+                        continue;
+                    }
+                    GuiEvent::ThreadsUpdated(threads)
+                }
+                event => event,
+            };
+            let scoped_threads_scope = match &event {
+                GuiEvent::ScopedThreadsUpdated { scope, .. }
+                    if self.is_logged_in
+                        && scope.matches_account(&self.user_uin)
+                        && scope.is_current_data() => Some(scope.clone()),
+                GuiEvent::ScopedThreadsUpdated { .. } => continue,
+                _ => None,
+            };
+            let event = match event {
+                GuiEvent::ScopedThreadsUpdated { threads, .. } => GuiEvent::ThreadsUpdated(threads),
+                event => event,
+            };
             match event {
                 GuiEvent::NotificationAuthorization { request_id, result } => {
                     self.notification_authorization.finish(request_id, result);
@@ -4851,6 +5143,10 @@ impl ZaloGuiApp {
                                     self.threads.push(incoming);
                                 }
                             }
+                            self.local_history_request = None;
+                            self.local_history_failed = false;
+                            self.hydrated_threads.clear();
+                            self.history_reached_start.clear();
                             format!("Đã nhập {} tin nhắn · {} tệp · {} loại chưa hỗ trợ · {} tệp không có trong sao lưu{}", report.messages_added, report.media_added, report.unsupported_records, report.missing_media, if refreshed { "" } else { " · Không thể làm mới hội thoại, hãy mở lại ứng dụng" })
                         }
                         Err(error) => format!("Không thể nhập bản sao lưu: {error}"),
@@ -4889,6 +5185,7 @@ impl ZaloGuiApp {
                         self.script_list_cache.clear();
                         self.script_logs_cache.clear();
                         self.script_loading_threads.clear();
+                        self.reset_script_privacy();
                         self.script_editing_id = None;
                         self.script_output.clear();
                         self.group_note_loading.clear();
@@ -4925,6 +5222,8 @@ impl ZaloGuiApp {
                         self.history_reached_start.clear();
                         self.hydrated_threads.clear();
                         self.hydrating_threads.clear();
+                        self.local_history_request = None;
+                        self.local_history_failed = false;
                         self.vanish_user_disabled.clear();
                         self.draft_map.clear();
                         self.draft_reply_map.clear();
@@ -4956,6 +5255,29 @@ impl ZaloGuiApp {
                 GuiEvent::SettingsFlushed => {
                     self.finish_windows_quit(ctx);
                     break;
+                }
+                GuiEvent::StartupThreadsLoaded { .. } => {}
+                GuiEvent::LocalHistoryLoaded { request, thread } => {
+                    let Some(selected) = self.threads.get_mut(self.selected_thread_index) else {
+                        continue;
+                    };
+                    if !request.is_current(
+                        self.local_history_request.as_ref(),
+                        &self.user_uin,
+                        &selected.id,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        continue;
+                    }
+                    if let Some(page) = thread {
+                        ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
+                        crate::chat::merge_thread_into(selected, page, true);
+                    } else {
+                        self.local_history_failed = true;
+                        self.show_toast(
+                            "Không tải được tin nhắn đã lưu. Chọn lại hội thoại để thử lại.",
+                        );
+                    }
                 }
                 GuiEvent::ThreadsUpdated(updates)
                 | GuiEvent::LiveThreadsUpdated(updates)
@@ -5395,7 +5717,13 @@ impl ZaloGuiApp {
                                 self.selected_thread_index = idx;
                             }
                         }
-                        if self.selected_thread_index >= self.threads.len() {
+                        if startup_summaries && active_tid.is_empty() {
+                            self.selected_thread_index = startup_selected_thread_index(
+                                &self.threads,
+                                &self.settings.hidden_threads,
+                            )
+                            .unwrap_or(0);
+                        } else if self.selected_thread_index >= self.threads.len() {
                             self.selected_thread_index = self.threads.len().saturating_sub(1);
                         }
                         // A merge may bring a stale history total; the event ledger is authoritative.
@@ -5405,8 +5733,14 @@ impl ZaloGuiApp {
                             }
                         }
                         self.refresh_vanish_watch();
-                        if !is_history_delivery {
-                            self.persist_threads_async();
+                        if !is_history_delivery && !startup_summaries {
+                            if let Some(scope) = scoped_threads_scope {
+                                if scope.is_current_data() {
+                                    self.persist_threads_scoped(scope);
+                                }
+                            } else {
+                                self.persist_threads_async();
+                            }
                         }
                         // Script on_message/on_keyword: gate rẻ theo DB rồi chạy trên RAM snapshot.
                         if !script_msg_pending.is_empty() {
@@ -5415,29 +5749,27 @@ impl ZaloGuiApp {
                                     &self.user_uin,
                                 );
                             let db = crate::store::db_path_for_account(scope.account_uin());
-                            let gated: Vec<(String, Vec<ChatMessage>)> =
-                                crate::thread_script::with_current_data_scope(&scope, || {
-                                    crate::store::MessageStore::open(&db)
-                                        .map(|s| {
-                                            script_msg_pending
-                                                .into_iter()
-                                                .filter(|(tid, _)| s.thread_has_message_scripts(tid))
-                                                .collect()
-                                        })
-                                        .unwrap_or_default()
-                                })
-                                .unwrap_or_default();
-                            if !gated.is_empty() {
-                                let snapshot = self.threads.clone();
-                                let tx = self.event_tx.clone();
-                                std::thread::spawn(move || {
-                                    for (tid, fresh) in &gated {
-                                        Self::run_message_scripts(
-                                            &db, &scope, tid, &snapshot, fresh, &tx,
-                                        );
-                                    }
-                                });
-                            }
+                            let snapshot = self.threads.clone();
+                            let tx = self.event_tx.clone();
+                            std::thread::spawn(move || {
+                                let gated: Vec<(String, Vec<ChatMessage>)> =
+                                    crate::thread_script::with_current_data_scope(&scope, || {
+                                        crate::store::MessageStore::open(&db)
+                                            .map(|s| {
+                                                script_msg_pending
+                                                    .into_iter()
+                                                    .filter(|(tid, _)| s.thread_has_message_scripts(tid))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                    .unwrap_or_default();
+                                for (tid, fresh) in &gated {
+                                    Self::run_message_scripts(
+                                        &db, &scope, tid, &snapshot, fresh, &tx,
+                                    );
+                                }
+                            });
                         }
                         // A pin/unpin from another device arrives only as an event message, so the
                         // board has to be re-read before the banner/chips can match the server.
@@ -5454,6 +5786,8 @@ impl ZaloGuiApp {
                         recorder.cancel();
                     }
                     self.reset_backup_ui();
+                    self.script_loading_threads.clear();
+                    self.reset_script_privacy();
                     let was_logged_in = self.is_logged_in;
                     self.is_logged_in = false;
                     self.map_viewer = None;
@@ -5480,7 +5814,14 @@ impl ZaloGuiApp {
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
                     self.notified_msg_ids.clear();
+                    self.history_reached_start.clear();
+                    self.hydrated_threads.clear();
+                    self.hydrating_threads.clear();
+                    self.local_history_request = None;
+                    self.local_history_failed = false;
                     self.selected_thread_index = 0;
+        self.local_history_request = None;
+        self.local_history_failed = false;
                     // Sweep không còn gì để quét — clear để đổi acc sau không quét nhầm (#875).
                     if let Ok(mut watch) = VANISH_THREADS.lock() {
                         watch.clear();
@@ -5497,6 +5838,7 @@ impl ZaloGuiApp {
                     self.script_list_cache.clear();
                     self.script_logs_cache.clear();
                     self.script_loading_threads.clear();
+                    self.reset_script_privacy();
                     self.script_editing_id = None;
                     self.script_output.clear();
                     self.group_note_loading.clear();
@@ -5504,6 +5846,10 @@ impl ZaloGuiApp {
                     self.group_stats_loading.clear();
                     self.group_summary_pending = None;
                     self.group_jump_pending = None;
+                }
+                GuiEvent::LocalDataWipeFailed(error) => {
+                    crate::logger::log_error("gui::wipe_local_data", &error);
+                    self.show_toast(format!("Không thể xóa dữ liệu cục bộ: {error}"));
                 }
                 GuiEvent::BackgroundAccountActivity(activity) => {
                     self.handle_background_account_activity(activity);
@@ -5540,9 +5886,29 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::FailedTextDraftSaved(result) => {
-                    if let Err(error) = result {
-                        crate::logger::log_error("gui::save_failed_text_draft", &error);
-                        self.show_toast("Không thể lưu nội dung gửi lỗi vì lịch sử đã thay đổi.");
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => self.show_toast("Không thể lưu nội dung gửi lỗi vì lịch sử đã thay đổi."),
+                        Err(error) => {
+                            crate::logger::log_error("gui::save_failed_text_draft", &error);
+                            self.show_toast("Không lưu được bản nháp gửi lỗi. Nội dung vẫn được giữ trong phiên hiện tại.");
+                        }
+                    }
+                }
+                GuiEvent::ScriptPrivacyLoaded { scope, request_id, thread_id, result } => {
+                    if self.script_privacy_pending.get(&thread_id) != Some(&request_id) {
+                        continue;
+                    }
+                    self.script_privacy_pending.remove(&thread_id);
+                    if !self.is_logged_in || !scope.matches_account(&self.user_uin) || !scope.is_current_data() {
+                        continue;
+                    }
+                    match result {
+                        Ok(allowed) => { self.script_privacy_cache.insert(thread_id, allowed); }
+                        Err(error) => {
+                            self.script_privacy_cache.entry(thread_id).or_insert(false);
+                            self.show_toast(format!("Không tải/lưu được quyền riêng tư: {error}"));
+                        }
                     }
                 }
                 GuiEvent::AddAccountPrepared {
@@ -5600,10 +5966,14 @@ impl ZaloGuiApp {
                     // thread khôi phục từ SQLite, không giữ watch của acc cũ (#875).
                     self.refresh_vanish_watch();
                     self.selected_thread_index = 0;
+        self.local_history_request = None;
+        self.local_history_failed = false;
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
                     self.history_reached_start.clear();
                     self.hydrated_threads.clear();
                     self.hydrating_threads.clear();
+                    self.local_history_request = None;
+                    self.local_history_failed = false;
                     self.vanish_user_disabled.clear();
                     // Group Workspace cache theo tài khoản cũ → xoá để nạp lại từ DB mới.
                     self.group_note_drafts.clear();
@@ -5617,6 +5987,7 @@ impl ZaloGuiApp {
                     self.script_list_cache.clear();
                     self.script_logs_cache.clear();
                     self.script_loading_threads.clear();
+                    self.reset_script_privacy();
                     self.script_editing_id = None;
                     self.script_output.clear();
                     self.group_note_loading.clear();
@@ -5666,6 +6037,9 @@ impl ZaloGuiApp {
                 | GuiEvent::ScheduledMessageSent { .. }
                 | GuiEvent::AccountSessionExpired { .. }
                 | GuiEvent::AccountSendFinished { .. }
+                | GuiEvent::ScriptMessageSent { .. }
+                | GuiEvent::ScriptSendFailed { .. }
+                | GuiEvent::SavedAccountDeleted { .. }
                 | GuiEvent::AccountMessageSent { .. }
                 | GuiEvent::AccountAttachmentSent { .. }
                 | GuiEvent::AccountAttachmentSendFailed { .. }
@@ -6362,20 +6736,24 @@ impl ZaloGuiApp {
                     self.failed_maps.insert(key, error);
                 }
                 GuiEvent::StickerImageFailed { key, permanent } => {
-                    if handle_sticker_fetch_failure_ex(
+                    let remove_tex = handle_sticker_fetch_failure_ex(
                         &mut self.loading_stickers,
                         &mut self.failed_stickers,
                         &key,
                         std::time::Instant::now(),
                         permanent,
-                    ) {
+                    );
+                    if remove_tex {
                         remove_cached_texture(
                             &mut self.sticker_textures,
                             &mut self.texture_lru,
                             &mut self.last_frame_textures,
                             &key,
                         );
-                        ctx.request_repaint();
+                    }
+                    ctx.request_repaint();
+                    if !permanent && !is_sticker_fetch_exhausted(&self.failed_stickers, &key) {
+                        ctx.request_repaint_after(STICKER_RETRY_COOLDOWN);
                     }
                 }
                 GuiEvent::BackupImageFetched { scope, key, result } => {
@@ -7524,17 +7902,21 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::ThreadScriptsLoaded {
                     scope,
+                    request_id,
                     thread_id,
                     scripts,
                     logs,
                 } => {
+                    if self.script_loading_threads.get(&thread_id) != Some(&request_id) {
+                        continue;
+                    }
+                    self.script_loading_threads.remove(&thread_id);
                     if !self.is_logged_in
                         || !scope.matches_account(&self.user_uin)
                         || !scope.is_current_data()
                     {
                         continue;
                     }
-                    self.script_loading_threads.remove(&thread_id);
                     self.script_list_cache.insert(thread_id.clone(), scripts);
                     self.script_logs_cache.insert(thread_id, logs);
                 }
@@ -7633,6 +8015,7 @@ impl ZaloGuiApp {
                         let _ = tx.send(WorkerCmd::RequestQr);
                     }
                 }
+                GuiEvent::ScopedThreadsUpdated { .. } => continue,
             }
         }
     }
@@ -9186,6 +9569,10 @@ impl ZaloGuiApp {
 
     /// Switch the UI to another saved account without scanning a QR code again.
     pub(crate) fn switch_to_saved_account(&mut self, target_uin: String) {
+        if self.deleting_accounts.contains(&target_uin) {
+            self.show_toast("Tài khoản đang được xóa khỏi thiết bị.");
+            return;
+        }
         if self.account_switch_pending {
             return;
         }
@@ -9247,6 +9634,8 @@ impl ZaloGuiApp {
         self.reset_archived_chat_state(None);
         self.threads.clear();
         self.selected_thread_index = 0;
+        self.local_history_request = None;
+        self.local_history_failed = false;
         self.clear_pending_texture_uploads();
         self.qr_texture = None;
         self.login_tab = LoginTab::QrCode;
@@ -9833,7 +10222,11 @@ pub enum WindowsCloseAction {
 }
 
 #[cfg(any(windows, test))]
-pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) -> WindowsCloseAction {
+pub fn windows_close_action(
+    quit: bool,
+    close_to_tray: bool,
+    active_call: bool,
+) -> WindowsCloseAction {
     if quit || !close_to_tray {
         WindowsCloseAction::Quit
     } else if active_call {
@@ -9871,8 +10264,8 @@ fn gui_flow_regressions_are_cargo_discovered() {
         "isolated GUI flow cases failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stdout.contains("running 33 tests"),
-        "Cargo did not discover all 33 GUI flow cases\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        stdout.contains("running 40 tests"),
+        "Cargo did not discover all 40 GUI flow cases\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
 

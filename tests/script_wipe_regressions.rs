@@ -48,7 +48,8 @@ fn stale_script_does_not_recreate_history_after_wipe() {
 
     // This models the worker's account-history wipe after it removes SQLite and sidecars.
     {
-        let _wipe = account_manager::begin_local_data_wipe("script-wipe-account-a");
+        let _wipe = account_manager::begin_local_data_wipe("script-wipe-account-a")
+            .expect("acquire account lifecycle gate");
         std::fs::remove_file(&db_path).expect("wipe account history");
         let _ = std::fs::remove_file(format!("{db_path}-wal"));
         let _ = std::fs::remove_file(format!("{db_path}-shm"));

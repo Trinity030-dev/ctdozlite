@@ -187,6 +187,25 @@ pub async fn run_cycle(
     can_send: bool,
 ) -> Result<AgentDecision> {
     let data_scope = crate::scheduler::ScheduledDispatchScope::capture();
+    run_cycle_scoped(
+        data_scope, session, db_path, threads, thread_id, seen, can_send,
+    )
+    .await
+}
+
+async fn run_cycle_scoped(
+    data_scope: crate::scheduler::ScheduledDispatchScope,
+    session: &crate::session::Session,
+    db_path: &str,
+    threads: &[crate::chat::Thread],
+    thread_id: &str,
+    seen: &mut HashSet<String>,
+    can_send: bool,
+) -> Result<AgentDecision> {
+    anyhow::ensure!(
+        data_scope.matches_session(session),
+        "account data changed before agent cycle"
+    );
     // 1. Fresh messages since last cycle (track outgoing for operator gate).
     let fresh: Vec<(String, String, String, bool)> = threads
         .iter()
@@ -460,10 +479,20 @@ pub async fn run_agent_loop(
 ) -> Result<()> {
     println!(
         "🤖 agent start thread={thread_id} poll={poll_secs}s {}",
-        if can_send { "[SEND ENABLED]" } else { "[dry-run]" }
+        if can_send {
+            "[SEND ENABLED]"
+        } else {
+            "[dry-run]"
+        }
     );
-    let mut threads = crate::chat::load_threads_cache();
-    crate::store::load_history_into_threads(&db_path, &mut threads, 50);
+    // This generation owns the entire RAM context; never recapture it over stale history.
+    let data_scope = crate::scheduler::ScheduledDispatchScope::capture();
+    let mut threads = crate::thread_script::with_current_data_scope(&data_scope, || {
+        let mut threads = crate::chat::load_threads_cache_for(data_scope.account_uin());
+        crate::store::load_history_into_threads(&db_path, &mut threads, 50);
+        threads
+    })
+    .ok_or_else(|| anyhow::anyhow!("account data changed before agent startup"))?;
     let mut state = crate::chat::PollState::default();
     let mut seen: HashSet<String> = HashSet::new();
     if let Some(t) = threads.iter().find(|t| t.id == thread_id) {
@@ -472,9 +501,13 @@ pub async fn run_agent_loop(
         }
     }
     loop {
+        anyhow::ensure!(
+            data_scope.matches_session(&session),
+            "account data changed; restart agent with fresh context"
+        );
         let mut st = state.clone();
         let mut th = threads.clone();
-        match crate::chat::poll_new_messages(&session, &mut st, &mut th).await {
+        match crate::chat::poll_agent_messages(&session, &mut st, &mut th, &data_scope).await {
             Ok(()) => {
                 state = st;
                 let before: HashSet<String> = threads
@@ -491,15 +524,19 @@ pub async fn run_agent_loop(
                         .map(|m| m.id.clone())
                         .collect();
                     if !fresh_ids.is_empty() {
-                        match run_cycle(&session, &db_path, &threads, &thread_id, &mut seen, can_send).await {
+                        match run_cycle_scoped(data_scope.clone(), &session, &db_path, &threads, &thread_id, &mut seen, can_send).await {
                             Ok(d) => println!("[agent] decision: {} — {}", d.action, d.reason),
                             Err(e) => eprintln!("[agent] cycle error: {e}"),
                         }
-                        crate::chat::save_threads_cache(&threads);
                     }
                 }
             }
-            Err(e) => eprintln!("[agent] poll error: {e}"),
+            Err(e) => {
+                if !data_scope.is_current_data() {
+                    return Err(e);
+                }
+                eprintln!("[agent] poll error: {e}");
+            }
         }
         tokio::time::sleep(Duration::from_secs(poll_secs.max(5))).await;
     }
